@@ -51,6 +51,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "vllm_looped_qwen38"))
 
+from code_sandbox import require_sandbox
 from scripts.eval_public_coding import (
     build_aime_prompt,
     build_he_prompt,
@@ -598,7 +599,7 @@ def run_worker(args: argparse.Namespace) -> None:
         if canon:
             assert grade_humaneval_plus(he0, canon), (
                 "[PREFLIGHT ABORT] grade_humaneval_plus failed on HumanEval/0 canonical_solution! "
-                "Check numpy installation and RLIMIT_AS in eval_public_coding.py."
+                "Check numpy installation and the memory limits in code_sandbox.py."
             )
             print("[preflight] HumanEval+ canonical_solution self-test PASS!", flush=True)
 
@@ -1162,6 +1163,7 @@ def main() -> None:
     ap.add_argument("--stochastic-n", type=int, default=1, help="Number of independent seeded rollouts (avg@K) on stochastic suites (aime_2024, aime_2025, livecodebench_v6)")
     ap.add_argument("--arms", default="")
     args = ap.parse_args()
+    require_sandbox()  # before the GPU is used
 
     if args.worker:
         run_worker(args)

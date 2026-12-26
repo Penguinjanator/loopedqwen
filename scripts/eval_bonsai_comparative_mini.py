@@ -17,6 +17,7 @@ import base64
 import concurrent.futures
 import ctypes
 import gzip
+import io
 import json
 import pickle
 import re
@@ -27,6 +28,10 @@ import urllib.request
 import zlib
 from pathlib import Path
 from typing import Any, Optional
+
+# `code_sandbox.py` lies at the top of the repository; on a machine without it, copy it beside this file
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
+from code_sandbox import require_sandbox, run_python
 
 _LIBSYS = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
 
@@ -97,11 +102,14 @@ def grade_humaneval_plus(item: dict, content: str, timeout_s: float = 8.0) -> bo
         )
     else:
         full_src = item["prompt"] + code + "\n\n" + item["test"] + f"\ncheck({ep})\n"
-    try:
-        proc = subprocess.run([sys.executable, "-c", full_src], capture_output=True, text=True, timeout=timeout_s)
-        return proc.returncode == 0
-    except Exception:
-        return False
+    return run_python(full_src, timeout_s=timeout_s).ok
+
+
+class _PlainUnpickler(pickle.Unpickler):
+    """Builds text, numbers and lists only: a pickle from a dataset could otherwise run any code."""
+
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError(f"unexpected {module}.{name} in benchmark data")
 
 
 def decode_lcb_tests(item: dict) -> list[dict]:
@@ -110,7 +118,7 @@ def decode_lcb_tests(item: dict) -> list[dict]:
     try:
         priv = json.loads(priv_raw)
     except Exception:
-        priv = json.loads(pickle.loads(zlib.decompress(base64.b64decode(priv_raw.encode("utf-8")))))
+        priv = json.loads(_PlainUnpickler(io.BytesIO(zlib.decompress(base64.b64decode(priv_raw)))).load())
     tests.extend(priv)
     return tests
 
@@ -146,21 +154,11 @@ def grade_livecodebench(item: dict, content: str, timeout_s: float = 12.0) -> bo
             + "    if isinstance(_got, tuple): _got = list(_got)\n"
             + "    if _got != _exp: raise AssertionError((_got, _exp))\n"
         )
-        try:
-            proc = subprocess.run([sys.executable, "-c", runner], input=json.dumps(tests), capture_output=True, text=True, timeout=timeout_s)
-            return proc.returncode == 0
-        except Exception:
-            return False
+        return run_python(runner, stdin=json.dumps(tests), timeout_s=timeout_s).ok
     # stdin/stdout test runner
-    full_src = LCB_IMPORTS + code
     for t in tests:
-        try:
-            proc = subprocess.run([sys.executable, "-c", full_src], input=str(t["input"]), capture_output=True, text=True, timeout=4.0)
-            if proc.returncode != 0:
-                return False
-            if _norm_stdout(proc.stdout) != _norm_stdout(str(t["output"])):
-                return False
-        except Exception:
+        res = run_python(LCB_IMPORTS + code, stdin=str(t["input"]), timeout_s=4.0)
+        if not res.ok or _norm_stdout(res.stdout) != _norm_stdout(str(t["output"])):
             return False
     return True
 
@@ -256,6 +254,7 @@ def main() -> None:
     ap.add_argument("--ctx-size", type=int, default=16384)
     ap.add_argument("--port", type=int, default=11239)
     args = ap.parse_args()
+    require_sandbox()
 
     work = Path(args.work_dir).expanduser().resolve()
     out_dir = work / "comparative_eval" / args.arm_tag

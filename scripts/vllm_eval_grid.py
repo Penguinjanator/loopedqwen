@@ -35,6 +35,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "vllm_looped_qwen38"))
 
 import pyarrow.parquet as pq
+from code_sandbox import require_sandbox, run_python
 from scripts.eval_public_coding import (
     build_aime_prompt,
     build_he_prompt,
@@ -43,7 +44,6 @@ from scripts.eval_public_coding import (
     grade_aime,
     grade_humaneval_plus,
     grade_livecodebench,
-    run_test_program,
 )
 from scripts.eval_public_mlx_serve import (
     build_gpqa_prompt,
@@ -91,7 +91,7 @@ def grade_humanevalfix(item: dict, code: Optional[str], timeout_s: float = 8.0) 
         )
     else:
         full_src = setup + "\n" + item["declaration"] + code + "\n\n" + item["test"] + "\n"
-    return run_test_program(full_src, timeout_s=timeout_s) is not None
+    return run_python(full_src, timeout_s=timeout_s).ok
 
 
 def build_mmlu_pro_prompt(item: dict) -> str:
@@ -459,6 +459,7 @@ def main() -> None:
     ap.add_argument("--cache-dir", default="/workspace/eval_cache")
     ap.add_argument("--hf-repo", default="sliderforthewin/loopedqwen-v3-staging")
     args = ap.parse_args()
+    require_sandbox()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

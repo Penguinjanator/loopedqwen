@@ -79,6 +79,9 @@ def main() -> None:
         grade_livecodebench,
     )
     from scripts.eval_public_mlx_serve import build_gpqa_prompt, grade_gpqa
+    from code_sandbox import require_sandbox
+
+    require_sandbox()
 
     out_dir = root / "runs" / "mixed468_exp" / "hard18"
     out_dir.mkdir(parents=True, exist_ok=True)

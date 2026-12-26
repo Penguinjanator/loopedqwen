@@ -41,6 +41,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "vllm_looped_qwen38"))
 
 import pyarrow.parquet as pq
+from code_sandbox import require_sandbox
 from scripts.vllm_eval_grid import (
     build_prompt_for,
     download_parquet_cached,
@@ -728,6 +729,7 @@ def main() -> None:
     ap.add_argument("--worker-depth", type=int, default=0)
     ap.add_argument("--worker-tag", default="")
     args = ap.parse_args()
+    require_sandbox()
 
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)

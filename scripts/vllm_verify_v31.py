@@ -44,6 +44,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from code_sandbox import require_sandbox
 from vllm_eval_uncapped import (
     aggregate_uncapped_scoreboard,
     build_prompt_for,
@@ -727,6 +728,7 @@ def main() -> None:
     ap.add_argument("--worker-depth", type=int, default=0)
     ap.add_argument("--omega-hi", type=float, default=0.15)
     args = ap.parse_args()
+    require_sandbox()
 
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)

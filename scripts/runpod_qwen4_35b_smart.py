@@ -493,6 +493,7 @@ mkdir -p /workspace/loopedqwen/tests /workspace/loopedqwen/runs/qwen4_35b_v41/ev
             "scripts/build_qwen4_anchor_rows.py",
             "scripts/distill_qwen4_35b_traces.py",
             "scripts/distill_qwen4_hard_frontier.py",
+            "code_sandbox.py",
             "scripts/eval_public_coding.py",
             "scripts/train_flash_loop.py",
             "scripts/train_v3_rlvr.py",

@@ -1029,6 +1029,9 @@ def main() -> None:
     if args.build_scorecard:
         build_scorecard(Path(args.out_dir), Path(args.scorecard_md))
         return
+    from code_sandbox import require_sandbox
+
+    require_sandbox()
     apply_variant_preset(args)
     evaluate_arm(args)
 

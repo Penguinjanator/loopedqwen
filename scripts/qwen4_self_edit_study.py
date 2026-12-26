@@ -45,6 +45,7 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from curate_qwen4_v11_rows import build_forbidden_index, is_contaminated, norm_text
+from code_sandbox import require_sandbox
 from eval_public_coding import (
     build_aime_prompt,
     build_lcb_prompt,
@@ -1799,6 +1800,8 @@ def main() -> None:
     ap.add_argument("--mlx-model-dir", type=Path, default=None)
     args = ap.parse_args()
 
+    if args.mode in ("t3-study", "resume-t3-final", "t1-study"):
+        require_sandbox()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if args.mode == "prepare-splits":
         splits = build_frozen_splits(

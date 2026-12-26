@@ -1,8 +1,11 @@
 """The graders that run a model's code against a benchmark's tests, with made-up answers."""
 from __future__ import annotations
 
+import base64
 import json
+import pickle
 import sys
+import zlib
 from pathlib import Path
 
 import pytest
@@ -10,6 +13,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+import code_sandbox  # noqa: E402
 from scripts import eval_public_coding as coding  # noqa: E402
 from scripts.eval_public_mlx_serve import grade_mbpp_plus  # noqa: E402
 from scripts.vllm_eval_grid import grade_humanevalfix  # noqa: E402
@@ -54,13 +58,83 @@ def test_livecodebench_grades_both_kinds_of_problem():
 
 
 def test_endless_answer_fails():
-    assert coding.run_test_program("while True: pass", timeout_s=1.0) is None
+    assert not coding.grade_livecodebench(_lcb([{"input": "", "output": "", "testtype": "stdin"}]),
+                                          "while True: pass", timeout_s=1.0)
 
 
 def test_trouble_with_the_machine_is_not_a_wrong_answer(monkeypatch):
     def no_process(*args, **kwargs):
         raise OSError("no more processes")
 
-    monkeypatch.setattr(coding.subprocess, "Popen", no_process)
+    code_sandbox.require_sandbox()
+    monkeypatch.setattr(code_sandbox.subprocess, "Popen", no_process)
     with pytest.raises(OSError):
-        coding.run_test_program("print(1)")
+        coding.grade_livecodebench(_lcb([{"input": "", "output": "1", "testtype": "stdin"}]), "print(1)")
+
+
+class _RunsCode:
+    """What a planted dataset file could hold: unpickling it calls a function."""
+
+    def __reduce__(self):
+        return (print, ("code ran while a dataset was read",))
+
+
+def _packed(obj) -> dict:
+    blob = base64.b64encode(zlib.compress(pickle.dumps(obj))).decode()
+    return {"public_test_cases": "[]", "private_test_cases": blob, "metadata": "{}"}
+
+
+def test_private_tests_are_read_without_running_code(capsys):
+    cases = [{"input": "1", "output": "2", "testtype": "stdin"}]
+    assert coding.decode_lcb_tests(_packed(json.dumps(cases))) == cases
+    with pytest.raises(pickle.UnpicklingError):
+        coding.decode_lcb_tests(_packed(_RunsCode()))
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("attack", [
+    "import os\nassert os.environ['HF_TOKEN'] == 'secret'\n",
+    "assert open({token!r}).read() == 'secret'\n",
+    "import socket\nsocket.create_server(('127.0.0.1', 0)).close()\n",
+], ids=["environment", "home", "network"])
+def test_answers_are_graded_in_the_sandbox(attack, tmp_path, monkeypatch):
+    """Each answer is right if, and only if, its attack works."""
+    (tmp_path / "token").write_text("secret")
+    monkeypatch.setenv("HF_TOKEN", "secret")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    code = attack.replace("{token!r}", repr(str(tmp_path / "token"))) + GOOD
+    assert not coding.grade_humaneval_plus({"entry_point": "add", "prompt": "def add(a, b):\n", "test": CHECK}, code)
+    assert not grade_mbpp_plus({"test": "assert add(2, 3) == 5"}, code)
+    assert not grade_humanevalfix({"entry_point": "add", "test": CHECK + "check(add)"}, code)
+    stdin = _lcb([{"input": "", "output": "5", "testtype": "stdin"}])
+    assert coding.grade_livecodebench(stdin, GOOD + "print(add(2, 3))")
+    assert not coding.grade_livecodebench(stdin, code + "print(add(2, 3))")
+    call = _lcb([{"input": "2\n3", "output": "5", "testtype": "functional"}], func_name="add")
+    assert coding.grade_livecodebench(call, GOOD)
+    assert not coding.grade_livecodebench(call, code)
+
+
+@pytest.fixture
+def mini(monkeypatch):
+    """The Mac mini script has graders of its own. It loads a macOS library that is not needed here."""
+    import ctypes
+    import importlib
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: None)
+    return importlib.import_module("scripts.eval_bonsai_comparative_mini")
+
+
+def test_mac_mini_script_grades_in_the_sandbox(mini, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "secret")
+    he = {"entry_point": "add", "prompt": "def add(a, b):\n", "test": LARGE + CHECK}
+    call = _lcb([{"input": "2\n3", "output": "5", "testtype": "functional"}], func_name="add")
+    leak = "import os\nassert os.environ['HF_TOKEN'] == 'secret'\n" + GOOD
+    for grade, item in ((mini.grade_humaneval_plus, he), (mini.grade_livecodebench, call)):
+        assert grade(item, f"```python\n{GOOD}```")
+        assert not grade(item, f"```python\n{BAD}```")
+        assert not grade(item, f"```python\n{leak}```")
+    stdin = _lcb([{"input": "2 3", "output": "5", "testtype": "stdin"}])
+    assert mini.grade_livecodebench(stdin, "```python\nprint(sum(map(int, input().split())))\n```")
+    assert not mini.grade_livecodebench(stdin, "```python\nprint(4)\n```")
+    with pytest.raises(pickle.UnpicklingError):
+        mini.decode_lcb_tests(_packed(_RunsCode()))

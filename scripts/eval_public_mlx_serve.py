@@ -32,6 +32,8 @@ sys.path.insert(0, str(ROOT))
 import pyarrow.parquet as pq
 from transformers import AutoTokenizer
 
+from code_sandbox import require_sandbox, run_python
+
 from scripts.eval_public_coding import (
     build_aime_prompt,
     build_he_prompt,
@@ -40,7 +42,6 @@ from scripts.eval_public_coding import (
     grade_aime,
     grade_humaneval_plus,
     grade_livecodebench,
-    run_test_program,
 )
 
 
@@ -68,7 +69,7 @@ def grade_mbpp_plus(item: dict, code: Optional[str], timeout_s: float = 10.0) ->
         + item["test"]
         + "\n"
     )
-    return run_test_program(full_src, timeout_s=timeout_s) is not None
+    return run_python(full_src, timeout_s=timeout_s).ok
 
 
 def build_gpqa_prompt(item: dict) -> str:
@@ -274,6 +275,7 @@ def main() -> None:
     ap.add_argument("--concurrency", type=int, default=16)
     ap.add_argument("--out", default="runs/v2_coder/eval_public")
     args = ap.parse_args()
+    require_sandbox()
 
     model_id = args.model_id or _detect_model_id(args.server)
     tok = None if args.api == "chat" else AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True)
