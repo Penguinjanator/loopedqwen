@@ -158,3 +158,20 @@ def test_rlvr_confines_model_code(secret):
     assert verify_rlvr_item(problem, f"```python\n{GOOD}```", False) == (True, "ok")
     for attack in hostile_answers(secret):
         assert not verify_rlvr_item(problem, f"```python\n{attack}```", False)[0], attack
+
+
+def test_hard_frontier_confines_model_code(secret):
+    from distill_qwen4_hard_frontier import _verify_codeforces_stdio
+
+    tests = [{"input": "2 3", "output": "5"}, {"input": "4 4", "output": "8"}]
+    solve = "print(add(*map(int, input().split())))\n"
+
+    def verdict(code):
+        return _verify_codeforces_stdio(tests, f"plan</think>\n```python\n{code}```", timeout_s=2.0)
+
+    assert verdict(GOOD + solve) == (True, "ok")
+    assert verdict(GOOD.replace("+", "-") + solve) == (False, "wa_tc0")
+    assert verdict("import sys\nsys.exit(3)  # gives up") == (False, "rc3_tc0")
+    assert verdict("while True:\n    pass  # never ends") == (False, "timeout_tc0")
+    for attack in hostile_answers(secret):
+        assert not verdict(attack + solve)[0], attack

@@ -47,6 +47,7 @@ from train_v3_rlvr import (
     build_verified_math_rlvr_items,
     verify_rlvr_item,
 )
+from code_sandbox import require_sandbox
 from verify_zero_contamination import build_eval_index, check_text_contaminated
 
 
@@ -157,6 +158,8 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--dry-run-pool", action="store_true", help="Assemble & zero-contamination-audit prompt pool without GPU")
     args = ap.parse_args()
+    if not args.dry_run_pool:
+        require_sandbox()
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
