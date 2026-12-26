@@ -334,5 +334,10 @@ class EvalOrphanTest(OrphanPodCase):
         self.check_no_orphans("runpod_v3_eval")
 
 
+class V4OrphanTest(OrphanPodCase):
+    def test_no_orphans(self) -> None:
+        self.check_no_orphans("runpod_v4_open_channel")
+
+
 if __name__ == "__main__":
     unittest.main()

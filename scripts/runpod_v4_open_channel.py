@@ -46,6 +46,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from runpod_lifecycle import PodGuard
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -53,10 +54,9 @@ from runpod_v3_smoke import (
     read_hf_token,
     read_runpod_key,
     ssh_run,
-    terminate_pod,
     wait_for_ssh,
 )
-from runpod_v3_train import create_train_pod, pod_is_alive
+from runpod_v3_train import create_train_pod
 
 
 def pod_is_running(api_key: str, pod_id: str) -> tuple[bool, bool]:
@@ -143,6 +143,7 @@ def main() -> None:
     port = 0
     rc = 1
     t_start = time.time()
+    pods = PodGuard(api_key)
 
     try:
         for _round in range(15):
@@ -164,12 +165,13 @@ def main() -> None:
                         continue
                     raise
 
+                pods.add(cand_id)
                 print(f"[v4-pod] Probing SSH + CUDA >=580 + MLX-CUDA + PyPI on {cand_id} ({gpu_type}, {cloud_type})...", flush=True)
                 try:
                     cand_host, cand_port = wait_for_ssh(api_key, cand_id, timeout_s=240)
                     if cand_host.startswith(("213.181.", "216.81.")):
                         print(f"[v4-pod] Skipping throttled subnet {cand_host}; terminating {cand_id}...", flush=True)
-                        terminate_pod(api_key, cand_id)
+                        pods.terminate(cand_id)
                         continue
                     ok = False
                     for _ in range(8):
@@ -194,13 +196,10 @@ def main() -> None:
                     if ok:
                         pod_id, host, port = cand_id, cand_host, cand_port
                         break
-                    terminate_pod(api_key, cand_id)
+                    pods.terminate(cand_id)
                 except Exception as exc:
                     print(f"[v4-pod] Preflight failed on {cand_id} ({exc}); terminating...", flush=True)
-                    try:
-                        terminate_pod(api_key, cand_id)
-                    except Exception:
-                        pass
+                    pods.terminate(cand_id)
             if pod_id:
                 break
             print("[v4-pod] Waiting 30s for H200 capacity...", flush=True)
@@ -208,6 +207,7 @@ def main() -> None:
 
         if not pod_id:
             raise RuntimeError("Could not boot a healthy 1x H200 pod with driver >=580 & MLX-CUDA")
+        pods.tidy(pod_id)
 
         # 1. Clone repo on pod & upload all local v4 files so exact tested code runs!
         init_cmd = """set -euo pipefail
@@ -584,16 +584,12 @@ echo "================ ALL V4 STAGES COMPLETE ================"
             exists, running = pod_is_running(api_key, pod_id)
             if not exists:
                 print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} self-terminated cleanly!", flush=True)
-                pod_id = ""
+                pods.forget(pod_id)
                 rc = 0
                 break
             if not running:
                 print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} transitioned to EXITED/preempted; terminating...", flush=True)
-                try:
-                    terminate_pod(api_key, pod_id)
-                except Exception:
-                    pass
-                pod_id = ""
+                pods.terminate(pod_id)
                 rc = 2
                 break
             try:
@@ -621,11 +617,7 @@ echo "================ ALL V4 STAGES COMPLETE ================"
                 rc = done_rc
                 break
     finally:
-        if pod_id and pod_is_alive(api_key, pod_id):
-            try:
-                terminate_pod(api_key, pod_id)
-            except Exception as exc:
-                print(f"[CRITICAL] Failed terminating {pod_id}: {exc}", flush=True)
+        pods.close()
 
     print(f"[v4-pod] Downloading synced artifacts from {args.hf_staging_repo}/{args.hf_out_prefix} -> {local_out} ...", flush=True)
     subprocess.call([
@@ -633,7 +625,7 @@ echo "================ ALL V4 STAGES COMPLETE ================"
         f"from huggingface_hub import snapshot_download; "
         f"snapshot_download(repo_id='{args.hf_staging_repo}', allow_patterns=['{args.hf_out_prefix}/**'], local_dir='{local_out}')"
     ])
-    sys.exit(rc)
+    sys.exit(pods.exit_code(rc))
 
 
 if __name__ == "__main__":
