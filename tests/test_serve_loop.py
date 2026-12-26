@@ -134,3 +134,45 @@ def test_normal_path_works_with_the_installed_mlx_lm(serve):
     s.close()
     assert s.generator.generation_available() is False
     assert s.generator._generation_failed is False  # no exception while stopping
+
+
+def test_mtp_and_normal_requests_share_the_generation_thread(serve):
+    # A forward pass keeps its state on the shared LoRA layers: two at once mix them up.
+    s = serve()
+    model = s.provider.model
+    forward, threads = model.forward, set()
+
+    def spy(*args, **kwargs):
+        threads.add(threading.current_thread().name)
+        return forward(*args, **kwargs)
+
+    model.forward = spy
+    requests = [
+        {"messages": [{"role": "user", "content": f"t{10 + i} t{20 + i} t{30 + i}"}], **kw}
+        for i in range(3)
+        for kw in ({}, {"tools": [{"type": "function", "function": {"name": "x"}}]})
+    ]
+
+    def answer(body):
+        status, reply = s.post(**body)
+        assert status == 200, reply
+        return reply["choices"][0]["message"]["content"]
+
+    alone = [answer(r) for r in requests]
+    with ThreadPoolExecutor(len(requests)) as pool:
+        together = list(pool.map(answer, requests))
+    assert together == alone
+    assert threads == {s.generator._generation_thread.name}
+
+
+def test_mtp_failure_is_answered_and_the_server_goes_on(serve, monkeypatch):
+    s = serve()
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("no memory")
+        yield
+
+    with monkeypatch.context() as m:
+        m.setattr(serve_loop, "mtp_speculative_stream", broken)
+        assert s.post() == (500, {"error": "no memory"})
+    assert s.post()[0] == 200

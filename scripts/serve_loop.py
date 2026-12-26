@@ -19,13 +19,15 @@ import json
 import logging
 import sys
 import time
-from dataclasses import replace
+from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable
 
 import mlx.core as mx
 from mlx_lm import load
 from mlx_lm.models.cache import LRUPromptCache
-from mlx_lm.server import APIHandler, ResponseGenerator, _run_http_server
+from mlx_lm.server import APIHandler, ModelDescription, ResponseGenerator, _run_http_server
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -128,7 +130,32 @@ class FixedModel:
         self.model = None
 
 
+@dataclass
+class GenerationThreadJob:
+    """Work for the generation thread; it is queued like a completion request."""
+
+    run: Callable[[], Any]
+
+
 class FixedResponseGenerator(ResponseGenerator):
+    def run_on_generation_thread(self, run: Callable[[], Any], model: ModelDescription):
+        """Return ``run()``, called on the one thread that may use the model.
+
+        A forward pass keeps its state (active LoRA layers, pass index) on the
+        shared layers, so two threads must never run the model at once.
+        """
+        result, _ = self.generate(GenerationThreadJob(run), SimpleNamespace(model=model))
+        return result
+
+    def _serve_single(self, item, *args, **kwargs):
+        rqueue, request, _ = item
+        if not isinstance(request, GenerationThreadJob):
+            return super()._serve_single(item, *args, **kwargs)
+        try:
+            rqueue.put(request.run())
+        except Exception as e:
+            rqueue.put(e)
+
     def _tokenize(self, tokenizer, request, args):
         on, effort = self.model_provider.modes[args.model.model]
         caller_kw = dict(getattr(args, "chat_template_kwargs", None) or {})
@@ -234,23 +261,35 @@ class BenchmarkAPI(APIHandler):
             if on and provider.cli_args.think_cap
             else None
         )
-        t0 = time.perf_counter()
         stats = SpecDecodeStats()
-        out_ids = [
-            s.token
-            for s in mtp_speculative_stream(
-                provider.model,
-                prompt_ids,
-                max_tokens=cap,
-                num_draft=provider.cli_args.num_draft_tokens,
-                eos_token_ids=eos_ids,
-                think_end_tokens=think_end,
-                think_cap=provider.cli_args.think_cap if on else None,
-                prefill_step_size=provider.cli_args.prefill_step_size,
-                stats_out=stats,
+
+        def _generate() -> tuple[list[int], float]:
+            t0 = time.perf_counter()
+            tokens = [
+                s.token
+                for s in mtp_speculative_stream(
+                    provider.model,
+                    prompt_ids,
+                    max_tokens=cap,
+                    num_draft=provider.cli_args.num_draft_tokens,
+                    eos_token_ids=eos_ids,
+                    think_end_tokens=think_end,
+                    think_cap=provider.cli_args.think_cap if on else None,
+                    prefill_step_size=provider.cli_args.prefill_step_size,
+                    stats_out=stats,
+                )
+            ]
+            return tokens, time.perf_counter() - t0
+
+        try:
+            out_ids, elapsed = self.response_generator.run_on_generation_thread(
+                _generate,
+                ModelDescription(self.requested_model, self.requested_draft_model, self.adapter),
             )
-        ]
-        elapsed = time.perf_counter() - t0
+        except Exception as exc:
+            logging.exception("MTP generation failed")
+            self.send_json({"error": str(exc)}, 400 if isinstance(exc, ValueError) else 500)
+            return
         raw_text = tok.decode(out_ids)
         reasoning_content = None
         content = raw_text
