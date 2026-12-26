@@ -180,7 +180,7 @@ def resolve_adapter_checkpoint(ckpt_spec: Optional[str]) -> Optional[str]:
 
     cand = Path(raw).expanduser()
     if cand.is_file():
-        return str(cand.resolve())
+        return os.path.abspath(cand)  # not resolve(): the Hugging Face cache links to blobs that have no .json beside them
 
     repo_id: Optional[str] = None
     ckpt_rel: Optional[str] = None
@@ -211,6 +211,14 @@ def resolve_adapter_checkpoint(ckpt_spec: Optional[str]) -> Optional[str]:
     return raw
 
 
+def _read_adapter_meta(ckpt_path: str) -> dict:
+    mp = Path(ckpt_path).with_suffix(".json")
+    if mp.is_file():
+        return json.loads(mp.read_text())
+    logger.warning("No %s beside the adapter: its settings (delta_rms_match, T_max, ...) are unknown, using defaults", mp)
+    return {}
+
+
 def resolve_loop_config(
     vllm_config: VllmConfig,
     *,
@@ -235,11 +243,7 @@ def resolve_loop_config(
     else:
         ckpt_path = resolve_adapter_checkpoint(raw_ckpt)
 
-    meta: dict = {}
-    if ckpt_path:
-        mp = Path(ckpt_path).with_suffix(".json")
-        if mp.exists():
-            meta = json.loads(mp.read_text())
+    meta: dict = _read_adapter_meta(ckpt_path) if ckpt_path else {}
     lc = dict(meta.get("loop_config", meta))
     lc.update({k: v for k, v in raw.items() if k != "ckpt_path"})
 
@@ -363,8 +367,7 @@ def refresh_loop_cfg_from_ckpt_json(
         num_passes=loop_cfg.num_passes,
         loop_cd_omega=0.15 if loop_cfg.num_passes >= 3 else 0.0,
     )
-    mp = Path(ckpt_path).with_suffix(".json")
-    meta: dict = json.loads(mp.read_text()) if mp.is_file() else {}
+    meta: dict = _read_adapter_meta(ckpt_path)
     lc = dict(meta.get("loop_config", meta)) if meta else {}
 
     staged = replace(loop_cfg)

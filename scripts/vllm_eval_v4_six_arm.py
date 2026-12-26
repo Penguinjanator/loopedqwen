@@ -1294,7 +1294,7 @@ def main() -> None:
 
     def _abs_if_exists(spec: str) -> str:
         p = Path(spec)
-        return str(p.resolve()) if p.exists() else spec
+        return os.path.abspath(p) if p.exists() else spec  # keeps the link, and so the .json beside it
 
     v31_spec = _abs_if_exists(args.v31_ckpt)
     v4_spec = _abs_if_exists(args.v4_ckpt) if args.v4_ckpt else ""

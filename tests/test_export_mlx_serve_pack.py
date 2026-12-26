@@ -126,8 +126,20 @@ class RmsMatchedAdapterTest(unittest.TestCase):
         self.assertIn("delta_rms_match", ctx.exception.stderr)
         self.assertFalse(self.out.exists())
 
-    def test_mixed_pack_builder_refuses(self) -> None:
+    def _write_linked_meta(self) -> None:
+        """As in the Hugging Face cache: both files are links to blobs named by their hash."""
         self._write_meta(delta_rms_match=True)
+        for path, blob in ((self.ckpt, "aa11"), (self.ckpt.with_suffix(".json"), "bb22")):
+            path.symlink_to(path.rename(path.with_name(blob)))
+
+    def test_export_refuses_a_link_into_the_hugging_face_cache(self) -> None:
+        self._write_linked_meta()
+        with self.assertRaises(subprocess.CalledProcessError) as ctx:
+            _export(self.base, self.ckpt, self.out)
+        self.assertIn("delta_rms_match", ctx.exception.stderr)
+
+    def test_mixed_pack_builder_refuses(self) -> None:
+        self._write_linked_meta()
         proc = subprocess.run(
             [sys.executable, str(ROOT / "scripts" / "build_loop_mixed_pack.py"),
              "--base-model", str(self.base), "--checkpoint", str(self.ckpt), "--out", str(self.out)],

@@ -438,10 +438,10 @@ open(out_path, "w").write(json.dumps(res))
     env["VLLM_LOOPED_NUM_PASSES"] = "1" if control_t1 else str(T)
     if control_t1:
         env["VLLM_LOOPED_CONTROL_T1"] = "1"
-        env["VLLM_LOOPED_CKPT"] = str(Path(ckpt).resolve())
+        env["VLLM_LOOPED_CKPT"] = os.path.abspath(ckpt)
     elif T > 1:
         env.pop("VLLM_LOOPED_CONTROL_T1", None)
-        env["VLLM_LOOPED_CKPT"] = str(Path(ckpt).resolve())
+        env["VLLM_LOOPED_CKPT"] = os.path.abspath(ckpt)
     else:
         env.pop("VLLM_LOOPED_CONTROL_T1", None)
         env.pop("VLLM_LOOPED_CKPT", None)

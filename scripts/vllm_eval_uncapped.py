@@ -792,7 +792,7 @@ def main() -> None:
     prev_dir = Path(args.prev_dir).resolve() if args.prev_dir else None
     cache_dir = out_dir / ".cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_abs = str(Path(args.ckpt).resolve()) if args.ckpt else ""
+    ckpt_abs = os.path.abspath(args.ckpt) if args.ckpt else ""  # keeps a link, and so the .json beside it
 
     if args.worker_depth > 0:
         run_worker_depth(

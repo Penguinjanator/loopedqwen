@@ -637,7 +637,7 @@ def main() -> None:
 
     build_loop_mixed_pack(
         base_dir=Path(args.base_model).expanduser().resolve(),
-        adapter_ckpt=Path(args.checkpoint).expanduser().resolve(),
+        adapter_ckpt=Path(os.path.abspath(Path(args.checkpoint).expanduser())),  # a link keeps its .json
         out_dir=Path(args.out).expanduser().resolve(),
         mtp_path=Path(args.mtp).expanduser().resolve() if args.mtp else None,
         cliff_bits=args.cliff_bits,

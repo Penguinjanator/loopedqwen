@@ -438,7 +438,7 @@ def tournament_identity(ckpts: Dict[str, str], model_id: str, suites: Dict[str, 
 
 def tournament_checkpoints(ckpt_dir: Path) -> Dict[str, str]:
     paths = {f"ckpt_{s}": ckpt_dir / f"ckpt_{s}.safetensors" for s in (200, 300, 400)}
-    return {name: str(p.resolve()) for name, p in paths.items() if p.exists()}
+    return {name: os.path.abspath(p) for name, p in paths.items() if p.exists()}  # a link keeps its .json
 
 
 def t2_is_finished(out_dir: Path, ckpt_dir: Path, model_id: str, *, trust_unrecorded: bool) -> bool:
@@ -704,7 +704,7 @@ def run_worker_high_t(
 
     tf = out_dir / "tournament_v31.json"
     winner = json.loads(tf.read_text())["winner"] if tf.exists() else "ckpt_200"
-    ckpt_path = str((ckpt_dir / f"{winner}.safetensors").resolve())
+    ckpt_path = os.path.abspath(ckpt_dir / f"{winner}.safetensors")
     os.environ["VLLM_LOOPED_CKPT"] = ckpt_path
 
     load_general_plugins()
@@ -832,7 +832,7 @@ def main() -> None:
         env["VLLM_LOOPED_CD_OMEGA"] = "0.0"
         env["VLLM_LOOPED_CD_REF"] = "first" if T == 2 else "prev"
         env["VLLM_LOOPED_CD_RMS_MATCH"] = "1"
-        env["VLLM_LOOPED_CKPT"] = str((ckpt_dir / "ckpt_200.safetensors").resolve())
+        env["VLLM_LOOPED_CKPT"] = os.path.abspath(ckpt_dir / "ckpt_200.safetensors")
         env["VLLM_CACHE_ROOT"] = str(cache_dir / f"vllm_v31_T{T}")
         cmd = [
             sys.executable, "-u", str(Path(__file__).resolve()),

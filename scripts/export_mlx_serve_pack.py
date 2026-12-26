@@ -404,7 +404,8 @@ def main() -> None:
         ckpt = Path(args.checkpoint).expanduser().resolve()
         if not ckpt.is_file():
             raise FileNotFoundError(f"Adapter checkpoint not found: {ckpt}")
-        meta_path = ckpt.with_suffix(".json")
+        # Beside the path that was given: a link into the Hugging Face cache ends at a blob without .json
+        meta_path = Path(os.path.abspath(Path(args.checkpoint).expanduser())).with_suffix(".json")
     else:
         ckpt_rel, meta_rel = VARIANT_FILES[args.variant]
         print(f"Fetching {args.variant} adapter ({ckpt_rel}) from {args.adapter_repo}...")
