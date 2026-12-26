@@ -13,12 +13,12 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from runpod_lifecycle import PodGuard
 from runpod_v3_smoke import (
     read_gh_token,
     read_hf_token,
     read_runpod_key,
     ssh_run,
-    terminate_pod,
     wait_for_ssh,
 )
 from runpod_v3_train import create_train_pod, pod_is_alive
@@ -85,6 +85,9 @@ def main() -> None:
     local_out = Path(args.local_out)
     local_out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
+    pods = PodGuard(api_key)
+    if pod_id:
+        pods.add(pod_id)
 
     try:
         if not pod_id:
@@ -105,6 +108,7 @@ def main() -> None:
                         continue
                     raise
 
+                pods.add(cand_id)
                 print(f"[eval] Probing MLX-CUDA on {cand_id} ({gpu_type}, {cloud_type})...", flush=True)
                 try:
                     cand_host, cand_port = wait_for_ssh(api_key, cand_id, timeout_s=300)
@@ -123,16 +127,14 @@ def main() -> None:
                     if ok:
                         pod_id, host, port = cand_id, cand_host, cand_port
                         break
-                    terminate_pod(api_key, cand_id)
+                    pods.terminate(cand_id)
                 except Exception as exc:
                     print(f"[eval] Preflight failed on {cand_id}: {exc}", flush=True)
-                    try:
-                        terminate_pod(api_key, cand_id)
-                    except Exception:
-                        pass
+                    pods.terminate(cand_id)
 
             if not pod_id:
                 raise RuntimeError("No healthy 80GB GPU available for eval")
+            pods.tidy(pod_id)
 
             prep_cmd = """set -euo pipefail
 if [ -f /etc/rp_environment ]; then set -a; source /etc/rp_environment; set +a; fi
@@ -259,7 +261,7 @@ echo "================ ALL EVALS COMPLETE ================"
             time.sleep(60)
             if not pod_is_alive(api_key, pod_id):
                 print(f"[eval-poll {(time.time()-t0)/60:.1f}m] Pod {pod_id} self-terminated cleanly!", flush=True)
-                pod_id = None
+                pods.forget(pod_id)
                 rc = 0
                 break
             try:
@@ -291,11 +293,7 @@ echo "================ ALL EVALS COMPLETE ================"
                 rc = done_rc
                 break
     finally:
-        if pod_id and pod_is_alive(api_key, pod_id):
-            try:
-                terminate_pod(api_key, pod_id)
-            except Exception as exc:
-                print(f"[CRITICAL] Failed to terminate eval pod {pod_id}: {exc}", flush=True)
+        pods.close()
 
     # Pull all eval JSONLs & log from HF AFTER pod termination
     subprocess.call([
@@ -303,7 +301,7 @@ echo "================ ALL EVALS COMPLETE ================"
         f"from huggingface_hub import snapshot_download; "
         f"snapshot_download(repo_id='{args.hf_repo}', allow_patterns=['v3_runs/eval_{args.ckpt_name}/*'], local_dir='{local_out}')"
     ])
-    sys.exit(rc)
+    sys.exit(pods.exit_code(rc))
 
 
 if __name__ == "__main__":

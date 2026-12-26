@@ -329,5 +329,10 @@ class RlvrOrphanTest(OrphanPodCase):
         self.check_no_orphans("runpod_v3_rlvr")
 
 
+class EvalOrphanTest(OrphanPodCase):
+    def test_no_orphans(self) -> None:
+        self.check_no_orphans("runpod_v3_eval")
+
+
 if __name__ == "__main__":
     unittest.main()
