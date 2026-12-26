@@ -724,7 +724,7 @@ def load_external_coding_dataset(
     """Load external JSONL or Parquet coding traces for ``train_loop.py``.
 
     Supported row schemas:
-      * ``{"prompt": str, "reasoning": Optional[str], "answer": str}``
+      * ``{"prompt": str, "reasoning": Optional[str], "answer": str, "tests": Optional[str]}``
       * ``{"messages": [{"role": ..., "content": ..., "reasoning_content": ...}]}``
     """
     p = Path(path)
@@ -763,6 +763,7 @@ def load_external_coding_dataset(
                     "prompt": r["prompt"],
                     "reasoning": r.get("reasoning"),
                     "answer": r["answer"],
+                    "tests": r.get("tests"),
                 }
             )
     return normalized
