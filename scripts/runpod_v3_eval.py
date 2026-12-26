@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runpod_lifecycle import PodGuard
+from runpod_lifecycle import JobWatch, PodGuard, exit_trap
 from runpod_v3_smoke import (
     read_gh_token,
     read_hf_token,
@@ -173,6 +173,13 @@ python3 -u scripts/eval_public_coding.py \\
 """
 
         max_secs = args.max_mins * 60
+        end_of_job = exit_trap(
+            "eval",
+            label="eval-pod",
+            hf_repo=args.hf_repo,
+            uploads=[("runs/v3_bugopt/eval_out", f"v3_runs/eval_{args.ckpt_name}", "**/*.jsonl")],
+            log_dest=f"v3_runs/eval_{args.ckpt_name}/eval_pod.log",
+        )
         remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
 if [ -f /etc/rp_environment ]; then set -a; source /etc/rp_environment; set +a; fi
@@ -181,42 +188,7 @@ if [ -r /proc/1/environ ]; then
   eval "$(tr '\\0' '\\n' < /proc/1/environ | grep -E '^(GITHUB_TOKEN|HF_TOKEN|RUNPOD_API_KEY|RUNPOD_POD_ID)=' | sed 's/^/export /')" || true
 fi
 
-self_terminate() {{
-  local ec=$?
-  echo "$ec" > /workspace/eval.rc
-  echo "[eval-pod] Exiting ($ec). Uploading eval JSONLs to HF & self-terminating pod ${{RUNPOD_POD_ID:-unknown}}..."
-  python3 -c "
-import os, json, urllib.request
-from pathlib import Path
-try:
-    from huggingface_hub import HfApi
-    api = HfApi()
-    for p in Path('/workspace/loopedqwen/runs/v3_bugopt/eval_out').rglob('*.jsonl'):
-        rel = p.relative_to('/workspace/loopedqwen/runs/v3_bugopt/eval_out')
-        api.upload_file(path_or_fileobj=str(p), path_in_repo=f'v3_runs/eval_{args.ckpt_name}/{{rel}}', repo_id='{args.hf_repo}')
-    lp = Path('/workspace/eval.log')
-    if lp.exists():
-        api.upload_file(path_or_fileobj=str(lp), path_in_repo='v3_runs/eval_{args.ckpt_name}/eval_pod.log', repo_id='{args.hf_repo}')
-except Exception as e:
-    print('upload warn:', e)
-key = os.environ.get('RUNPOD_API_KEY', '')
-pid = os.environ.get('RUNPOD_POD_ID', '')
-if key and pid:
-    req = urllib.request.Request(
-        f'https://api.runpod.io/graphql?api_key={{key}}',
-        data=json.dumps({{'query': 'mutation($id: String!) {{ podTerminate(input: {{podId: $id}}) }}', 'variables': {{'id': pid}}}}).encode(),
-        headers={{'Content-Type': 'application/json', 'User-Agent': 'v3-eval-self-terminate'}},
-    )
-    try:
-        urllib.request.urlopen(req, timeout=20).read()
-        print('[eval-pod] Self-terminated pod', pid)
-    except Exception as e:
-        print('[eval-pod] Self-terminate error:', e)
-" || true
-}}
-trap 'exit 143' TERM INT
-trap self_terminate EXIT
-
+{end_of_job}
 cd /workspace/loopedqwen
 if [ ! -f runs/v3_bugopt/eval_ckpt/{args.ckpt_name}.safetensors ]; then
   python3 -c "
@@ -256,13 +228,11 @@ echo "================ ALL EVALS COMPLETE ================"
         assert ssh_run(host, port, wrapper, timeout_s=60) == 0
         print(f"[eval] Detached eval suite started on pod {pod_id} (dual kill-switch, cap={args.max_mins}m). Polling every 60s...", flush=True)
 
-        deadline = t0 + max_secs + 180
-        while time.time() < deadline:
-            time.sleep(60)
+        watch = JobWatch(pods, pod_id, host, port, job="eval", max_secs=max_secs)
+        for _ in watch.polls(60):
             if not pod_is_alive(api_key, pod_id):
-                print(f"[eval-poll {(time.time()-t0)/60:.1f}m] Pod {pod_id} self-terminated cleanly!", flush=True)
-                pods.forget(pod_id)
-                rc = 0
+                print(f"[eval-poll {(time.time()-t0)/60:.1f}m] Pod {pod_id} no longer exists.", flush=True)
+                rc = watch.gone()
                 break
             try:
                 out = subprocess.check_output(
@@ -274,7 +244,7 @@ echo "================ ALL EVALS COMPLETE ================"
                         "-o", "UserKnownHostsFile=/dev/null",
                         "-o", "ConnectTimeout=15",
                         f"root@{host}",
-                        "if [ -f /workspace/eval.rc ]; then echo DONE:$(cat /workspace/eval.rc); fi; tail -n 8 /workspace/eval.log 2>/dev/null || true",
+                        watch.command + "tail -n 8 /workspace/eval.log 2>/dev/null || true",
                     ],
                     text=True,
                     timeout=30,
@@ -283,11 +253,8 @@ echo "================ ALL EVALS COMPLETE ================"
                 print(f"[eval-poll {(time.time()-t0)/60:.1f}m] Transient SSH error ({exc}); retrying...", flush=True)
                 continue
             lines = [ln for ln in out.splitlines() if ln.strip()]
-            done_rc = None
-            for ln in lines:
-                if ln.startswith("DONE:"):
-                    done_rc = int(ln.split(":", 1)[1].strip())
-            tail = " | ".join(ln for ln in lines if not ln.startswith("DONE:"))[-280:]
+            done_rc = watch.read(out)
+            tail = " | ".join(ln for ln in lines if not ln.startswith(("DONE:", "UPLOAD_FAILED:")))[-280:]
             print(f"[eval-poll {(time.time()-t0)/60:.1f}m] {tail}", flush=True)
             if done_rc is not None:
                 rc = done_rc

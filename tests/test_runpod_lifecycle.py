@@ -26,6 +26,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import runpod_v3_smoke as smoke  # noqa: E402
 
+REAL_RUN = subprocess.run  # the launchers see FakeCloud instead
+
 API_KEY = "rpa_FAKEKEYFAKEKEYFAKEKEYFAKEKEY"
 HF_TOKEN = "hf_FAKETOKEN"
 
@@ -411,6 +413,264 @@ class ZeroTrainCase(OrphanPodCase):
 class ZeroTrainOrphanTest(ZeroTrainCase):
     def test_no_orphans(self) -> None:
         self.check_no_orphans("runpod_qwen4_zero_train_suite")
+
+
+FAKE_HUB = """
+import os
+from pathlib import Path
+BOX = Path(os.environ["BOX"])
+
+def _log(line):
+    rc = any(BOX.glob("ws/*.rc"))
+    with open(BOX / "events", "a") as f:
+        f.write(f"upload {line} rc_written={rc}\\n")
+
+class HfApi:
+    def _check(self):
+        if float((BOX / "clock").read_text()) < float((BOX / "hub_up_at").read_text()):
+            raise OSError("HF is down")
+    def upload_file(self, *, path_or_fileobj, path_in_repo, repo_id):
+        self._check()
+        assert Path(path_or_fileobj).is_file()
+        _log(path_in_repo)
+    def upload_folder(self, *, folder_path, path_in_repo, repo_id, ignore_patterns=()):
+        self._check()
+        for p in sorted(Path(folder_path).rglob("*")):
+            if p.is_file() and not p.name.startswith("_"):
+                _log(f"{path_in_repo}/{p.relative_to(folder_path)}")
+"""
+
+# Imported by every Python process on the fake pod: nothing leaves this machine.
+FAKE_NET = """
+import io, json, os, urllib.request
+
+def urlopen(req, timeout=None):
+    assert req.full_url == "https://api.runpod.io/graphql?api_key=" + os.environ["RUNPOD_API_KEY"], req.full_url
+    body = json.loads(req.data)
+    assert "podTerminate" in body["query"] and "$id: String!" in body["query"], body
+    with open(os.environ["BOX"] + "/events", "a") as f:
+        f.write("terminate " + body["variables"]["id"] + "\\n")
+    return io.BytesIO(b'{"data": {}}')
+
+urllib.request.urlopen = urlopen
+"""
+
+
+class FakePod:
+    """Runs the real remote script in a temporary folder, on a clock that only `sleep` moves."""
+
+    def __init__(self, box: Path, script: str) -> None:
+        self.box, self.ws, self.script = box, box / "ws", script
+        (self.ws / "loopedqwen").mkdir(parents=True)
+        (box / "bin").mkdir()
+        (box / "py").mkdir()
+        (box / "py/huggingface_hub.py").write_text(FAKE_HUB)
+        (box / "py/sitecustomize.py").write_text(FAKE_NET)
+        self.stub("python3", f'exec "{sys.executable}" "$@"')
+        self.stub("sleep", 'echo $(( $(cat "$BOX/clock") + $1 )) > "$BOX/clock"')
+        self.stub("date", 'cat "$BOX/clock"')
+        if not Path("/usr/bin/timeout").exists():  # macOS
+            self.stub("timeout", 'shift 3; exec "$@"')
+        (box / "clock").write_text("1000000\n")
+        self.hub_up_at(0)
+
+    def stub(self, name: str, body: str) -> None:
+        path = self.box / "bin" / name
+        path.write_text(f"#!/bin/bash\n{body}\n")
+        path.chmod(0o755)
+
+    def hub_up_at(self, seconds: float) -> None:
+        (self.box / "hub_up_at").write_text(str(1_000_000 + seconds))
+
+    def local(self, text: str) -> str:
+        text = text.replace("/workspace", str(self.ws)).replace("/opt/vllm/bin/python", "python3")
+        return text.replace("/proc/1/environ", "/nonexistent").replace("/etc/rp_environment", "/nonexistent")
+
+    def bash(self, text: str) -> subprocess.CompletedProcess:
+        env = {
+            "PATH": f"{self.box}/bin:/usr/bin:/bin",
+            "HOME": str(self.box),
+            "BOX": str(self.box),
+            "PYTHONPATH": str(self.box / "py"),
+            "RUNPOD_API_KEY": API_KEY,
+            "RUNPOD_POD_ID": "pod1",
+        }
+        return REAL_RUN(["bash", "-c", self.local(text)], env=env, capture_output=True, text=True, timeout=60)
+
+    def run_job(self, body: str) -> None:
+        """Run the script with its work replaced by `body`; its exit trap is the real one."""
+        head, _, _ = self.script.partition("trap self_terminate EXIT\n")
+        done = self.bash(f"{head}trap self_terminate EXIT\ncd /workspace/loopedqwen\n{body}\n")
+        self.output = done.stdout + done.stderr
+
+    @property
+    def events(self) -> list[str]:
+        path = self.box / "events"
+        return path.read_text().splitlines() if path.exists() else []
+
+    @property
+    def elapsed(self) -> int:
+        return int((self.box / "clock").read_text()) - 1_000_000
+
+    def read(self, name: str) -> str | None:
+        path = self.ws / name
+        return path.read_text().strip() if path.exists() else None
+
+
+class EndOfJobChecks:
+    """What happens between the end of the work on the pod and its termination."""
+
+    module = ""
+    argv: tuple[str, ...] = ()
+    results: dict[str, str] = {}  # file the job writes (in the repo folder) -> its path on HF
+    log = ""  # path of the log on HF
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.boxes = 0
+
+    def run_launcher(self, state) -> tuple[object, str]:
+        """`state(cloud, seconds since launch)` is what a poll of the pod prints."""
+        self.cloud.pods.clear()
+        self.cloud.created.clear()
+        self.launched_at = None
+
+        def on_ssh(cloud, cmd):
+            found = re.search(r"cat <<'(EOF_\w+)' > (/workspace/\S+)\n(.*)\n\1\n", cmd, re.S)
+            if found:
+                self.launched_at, self.script, self.launch_cmd = cloud.now, found[3], cmd
+                return 0, ""
+            if self.launched_at is not None and "echo DONE:" in cmd:
+                self.poll_cmd = cmd
+                return 0, state(cloud, cloud.now - self.launched_at)
+            return 0, ""
+
+        self.cloud.on_ssh = on_ssh
+        return self.launch(self.module, *self.argv, "--local-out", str(self.tmp / "out"))
+
+    def pod(self) -> FakePod:
+        self.run_launcher(lambda _cloud, _t: "DONE:0")
+        self.job = re.search(r"/workspace/(\w+)\.rc \]", self.poll_cmd)[1]
+        self.boxes += 1
+        pod = FakePod(self.tmp / f"box{self.boxes}", self.script)
+        (pod.ws / f"{self.job}.log").write_text("log\n")
+        return pod
+
+    def work(self) -> str:
+        return "".join(f"mkdir -p {Path(f).parent}; echo x > {f}\n" for f in self.results)
+
+    # -- on the pod ------------------------------------------------------------
+    def test_results_are_uploaded_before_the_done_marker_and_the_termination(self) -> None:
+        for body, rc in (("exit 0", "0"), ("exit 7", "7"), ("echo $undefined", "1"), ("kill -TERM $$; true", "143")):
+            with self.subTest(body):
+                pod = self.pod()
+                pod.run_job(self.work() + body)
+                uploads = [f"upload {dest} rc_written=False" for dest in (*self.results.values(), self.log)]
+                self.assertCountEqual(pod.events[:-1], uploads, pod.output)
+                self.assertEqual(pod.events[-1], "terminate pod1")
+                self.assertEqual(pod.read(f"{self.job}.rc"), rc)
+                self.assertIsNone(pod.read(f"{self.job}.upload_failed"))
+                self.assertIn(f"DONE:{rc}", pod.bash(self.poll_cmd).stdout)
+
+    def test_failed_upload_keeps_the_pod_and_is_retried(self) -> None:
+        pod = self.pod()
+        pod.hub_up_at(3600)
+        pod.run_job(self.work() + "exit 0")
+        self.assertEqual(len(pod.events), len(self.results) + 2, pod.output)
+        self.assertEqual(pod.events[-1], "terminate pod1")
+        self.assertIsNone(pod.read(f"{self.job}.upload_failed"))
+        self.assertIn("CRITICAL: the results are NOT uploaded", pod.output)
+        self.assertLess(pod.elapsed, 3600 + 600)
+
+    # -- in the launcher ---------------------------------------------------------
+    def test_launcher_waits_for_the_done_marker_and_returns_the_exit_code(self) -> None:
+        ended, _ = self.run_launcher(lambda _cloud, t: "DONE:7" if t > 3000 else "still uploading")
+        self.assertNotEqual(ended, 0)
+        self.assertGreater(self.cloud.now - self.launched_at, 3000)
+        self.assertEqual(self.cloud.pods, {})
+        ended, _ = self.run_launcher(lambda _cloud, _t: "DONE:0")
+        self.assertEqual(ended, 0)
+
+    def test_launcher_reports_a_failed_upload_and_leaves_the_pod_alone(self) -> None:
+        def ctrl_c_later(_cloud, t):
+            if t > 1000:
+                raise KeyboardInterrupt
+            return "UPLOAD_FAILED:7000"
+
+        ended, out = self.run_launcher(ctrl_c_later)
+        self.assertIsInstance(ended, KeyboardInterrupt)
+        self.assertEqual(list(self.cloud.pods), ["pod1"])
+        self.assertRegex(out.splitlines()[-1], r"NOT uploaded and exist only on pod pod1.* scp -r -P 2222 root@192.0.2.1")
+
+    def test_lost_results_are_never_a_success(self) -> None:
+        ended, out = self.run_launcher(lambda _cloud, _t: "DONE:0\nUPLOAD_FAILED:-5")
+        self.assertNotEqual(ended, 0)
+        self.assertEqual(self.cloud.pods, {})
+        self.assertIn("could not upload its results", out)
+
+    def test_pod_that_vanished_is_not_a_success(self) -> None:
+        def vanish(cloud, _t):
+            cloud.pods.clear()
+            return "working"
+
+        ended, out = self.run_launcher(vanish)
+        self.assertNotEqual(ended, 0)
+        self.assertIn("exit code was never read", out)
+
+
+class EvalEndOfJobTest(EndOfJobChecks, LauncherCase):
+    module = "runpod_v3_eval"
+    results = {
+        "runs/v3_bugopt/eval_out/he_direct/a.jsonl": "v3_runs/eval_ckpt_600/he_direct/a.jsonl",
+        "runs/v3_bugopt/eval_out/b.jsonl": "v3_runs/eval_ckpt_600/b.jsonl",
+    }
+    log = "v3_runs/eval_ckpt_600/eval_pod.log"
+
+    # The rest of the shared helper (exit_trap, JobWatch), checked once with this launcher.
+    def test_pod_is_kept_for_a_bounded_time_only(self) -> None:
+        pod = self.pod()
+        pod.hub_up_at(10**9)
+        pod.run_job(self.work() + "exit 0")
+        self.assertEqual(pod.events, ["terminate pod1"], pod.output)
+        self.assertGreater(pod.elapsed, 7200)
+        self.assertLess(pod.elapsed, 7200 + 900)
+        self.assertRegex(pod.bash(self.poll_cmd).stdout, r"DONE:0\nUPLOAD_FAILED:-\d+")
+
+    def test_job_without_results_does_not_hold_the_pod(self) -> None:
+        pod = self.pod()
+        pod.hub_up_at(10**9)
+        pod.run_job("exit 1")
+        self.assertEqual(pod.events, ["terminate pod1"], pod.output)
+        self.assertLess(pod.elapsed, 600)
+
+    def test_launcher_terminates_the_pod_once_a_later_upload_worked(self) -> None:
+        ended, out = self.run_launcher(lambda _cloud, t: "DONE:0" if t > 6000 else "UPLOAD_FAILED:7000")
+        self.assertEqual(ended, 0)
+        self.assertEqual(self.cloud.pods, {})
+        self.assertIn("uploaded its results after all", out)
+
+    def test_launcher_that_slept_past_its_deadline_looks_before_it_terminates(self) -> None:
+        looks = []
+
+        def state(cloud, _t):
+            looks.append(1)
+            if len(looks) == 1:
+                cloud.now += 10**6  # the laptop sleeps
+                return "working"
+            if len(looks) == 2:
+                raise subprocess.TimeoutExpired("ssh", 30)  # Wi-Fi is not back yet
+            if len(looks) < 40:
+                return "UPLOAD_FAILED:5000"
+            return "DONE:0"
+
+        ended, _ = self.run_launcher(state)
+        self.assertEqual((ended, len(looks)), (0, 40))
+
+    def test_pod_that_never_finishes_is_terminated(self) -> None:
+        ended, out = self.run_launcher(lambda _cloud, _t: "working")
+        self.assertNotEqual(ended, 0)
+        self.assertEqual(self.cloud.pods, {})
+        self.assertIn("did not finish", out)
 
 
 if __name__ == "__main__":

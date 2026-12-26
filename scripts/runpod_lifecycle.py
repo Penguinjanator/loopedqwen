@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import itertools
+import json
 import re
 import secrets
 import time
@@ -72,6 +73,7 @@ class PodGuard:
     def __init__(self, api_key: str) -> None:
         self.api_key = api_key
         self.pods: list[str] = []
+        self.held: dict[str, str] = {}  # pods that are left alone on purpose, and why
 
     def add(self, pod_id: str) -> None:
         if pod_id not in self.pods:
@@ -80,6 +82,14 @@ class PodGuard:
     def forget(self, pod_id: str) -> None:
         if pod_id in self.pods:
             self.pods.remove(pod_id)
+
+    def hold(self, pod_id: str, why: str) -> None:
+        """Leave a pod that terminates itself later alone, also in close(), and say why."""
+        print(why, flush=True)
+        self.held[pod_id] = why
+
+    def release(self, pod_id: str) -> None:
+        self.held.pop(pod_id, None)
 
     def terminate(self, pod_id: str) -> bool:
         """Terminate a pod; a failure is reported and tried again by tidy() and close()."""
@@ -103,14 +113,15 @@ class PodGuard:
             self._add_strays()
         except Exception as exc:
             print(f"[runpod] Could not list pods ({exc}); will look again at the end.", flush=True)
-        for pod_id in [p for p in self.pods if p not in in_use]:
+        for pod_id in [p for p in self.pods if p not in in_use and p not in self.held]:
             self.terminate(pod_id)
 
     def close(self) -> None:
-        """Terminate every pod of this run, check that they are gone, and say so if one is not."""
+        """Terminate every pod of this run that is not on hold, check that they are gone, and
+        say so if one is not."""
         try:
             for _ in range(3):
-                for pod_id in list(self.pods):
+                for pod_id in [p for p in self.pods if p not in self.held]:
                     self.terminate(pod_id)
                 time.sleep(4)
                 try:
@@ -118,13 +129,16 @@ class PodGuard:
                 except Exception as exc:
                     print(f"[CRITICAL] Could not check that no pod of this run is left: {exc}", flush=True)
                     continue
-                if not self.pods:
+                if all(p in self.held for p in self.pods):
                     break
         finally:
             self.report()
 
     def report(self) -> None:
         for pod_id in self.pods:
+            if pod_id in self.held:
+                print(self.held[pod_id], flush=True)
+                continue
             print(
                 f"[CRITICAL] Pod {pod_id} is STILL RUNNING AND BILLING. "
                 "Terminate it by hand: https://console.runpod.io/pods",
@@ -135,3 +149,221 @@ class PodGuard:
         """Call last: repeats the warning below all other output and never reports success over it."""
         self.report()
         return (rc or 5) if self.pods else rc
+
+
+# ---------------------------------------------------------------------------
+# The end of a job on the pod: upload, then the done marker, then termination.
+# ---------------------------------------------------------------------------
+
+UPLOAD_SECS = 45 * 60  # time for the first upload attempts after the job has ended
+HOLD_SECS = 2 * 3600  # how long a pod whose upload failed is kept, still retrying
+READ_SECS = 180  # how long the pod waits so that the launcher can read the exit code
+SLACK_SECS = 300
+
+RC_NOT_SAVED = 4  # the job ended well, but its results could not be uploaded
+RC_UNKNOWN = 3  # the pod was gone before its exit code could be read
+
+_EXIT_TRAP = r"""
+lq_upload() {
+  timeout -s KILL "$1" @PYTHON@ - <<'LQ_UPLOAD_PY'
+import json, sys
+from pathlib import Path
+
+failed = 0
+for folder, dest, pattern in json.loads(r'''@UPLOADS@'''):
+    folder = Path(folder)
+    if not any(p.is_file() for p in folder.rglob('*')):
+        continue  # the job ended before it produced anything
+    try:
+        from huggingface_hub import HfApi
+        api = HfApi()
+        if pattern is None:
+            api.upload_folder(
+                folder_path=str(folder), path_in_repo=dest, repo_id='@REPO@',
+                ignore_patterns=['_*', '*_bench_cache*', '*_tmp_vllm*'],
+            )
+            continue
+        files = [p for p in sorted(folder.glob(pattern)) if p.is_file()]
+    except Exception as exc:
+        print('[upload] FAILED', folder, exc, flush=True)
+        failed += 1
+        continue
+    for p in files:
+        try:
+            api.upload_file(path_or_fileobj=str(p), path_in_repo=f'{dest}/{p.relative_to(folder)}', repo_id='@REPO@')
+        except Exception as exc:
+            print('[upload] FAILED', p, exc, flush=True)
+            failed += 1
+sys.exit(1 if failed else 0)
+LQ_UPLOAD_PY
+}
+
+lq_put() { echo "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"; }
+
+self_terminate() {
+  local ec=$? saved=no left end pause
+  set +eu
+  trap '' TERM INT
+  echo "[@LABEL@] Exiting ($ec). Uploading results, then self-terminating pod ${RUNPOD_POD_ID:-unknown}..."
+  end=$(( $(date +%s) + @UPLOAD_SECS@ ))
+  for pause in 0 20 60; do
+    sleep $pause
+    left=$(( end - $(date +%s) ))
+    [ $left -gt 0 ] || break
+    if lq_upload $left; then saved=yes; break; fi
+  done
+  if [ $saved = no ]; then
+    end=$(( $(date +%s) + @HOLD_SECS@ ))
+    lq_put /workspace/@JOB@.upload_failed $end
+    echo "[@LABEL@] CRITICAL: the results are NOT uploaded. Keeping this pod @HOLD_MINS@ minutes and retrying."
+    while sleep 120; left=$(( end - $(date +%s) )); [ $left -gt 0 ]; do
+      if lq_upload $left; then saved=yes; rm -f /workspace/@JOB@.upload_failed; break; fi
+    done
+  fi
+  echo "[@LABEL@] Results uploaded: $saved"
+  timeout -s KILL 300 @PYTHON@ - <<'LQ_LOG_PY'
+from huggingface_hub import HfApi
+HfApi().upload_file(path_or_fileobj='/workspace/@JOB@.log', path_in_repo='@LOG_DEST@', repo_id='@REPO@')
+LQ_LOG_PY
+  # The launcher terminates the pod as soon as it sees this file: nothing may be left to upload.
+  lq_put /workspace/@JOB@.rc $ec
+  sleep @READ_SECS@
+  for pause in 15 60 120 300 0; do
+    @PYTHON@ - <<'LQ_TERMINATE_PY' && return
+import json, os, urllib.request
+query = 'mutation($id: String!) { podTerminate(input: {podId: $id}) }'
+req = urllib.request.Request(
+    'https://api.runpod.io/graphql?api_key=' + os.environ['RUNPOD_API_KEY'],
+    data=json.dumps({'query': query, 'variables': {'id': os.environ['RUNPOD_POD_ID']}}).encode(),
+    headers={'Content-Type': 'application/json', 'User-Agent': 'loopedqwen-self-terminate'},
+)
+reply = json.loads(urllib.request.urlopen(req, timeout=20).read())
+if reply.get('errors'):
+    raise SystemExit(f"[pod] self-terminate refused: {reply['errors']}")
+LQ_TERMINATE_PY
+    sleep $pause
+  done
+  echo "[@LABEL@] CRITICAL: pod ${RUNPOD_POD_ID:-unknown} could not terminate itself and is STILL BILLING."
+}
+trap 'exit 143' TERM INT
+trap self_terminate EXIT
+"""
+
+
+def exit_trap(
+    job: str,
+    *,
+    label: str,
+    hf_repo: str,
+    uploads: list[tuple[str, str, str | None]],
+    log_dest: str,
+    python: str = "python3",
+) -> str:
+    """Bash that ends a pod job: upload the results, write /workspace/<job>.rc, terminate the pod.
+
+    `uploads` lists (folder under /workspace/loopedqwen, path in the HF repo, glob); without a
+    glob the whole folder is uploaded, except caches and names starting with "_". The job must
+    write its log to /workspace/<job>.log. If the upload fails, the pod stays for HOLD_SECS,
+    keeps retrying and says so in /workspace/<job>.upload_failed.
+    """
+    specs = [[f"/workspace/loopedqwen/{folder}", dest, pattern] for folder, dest, pattern in uploads]
+    text = _EXIT_TRAP
+    for key, value in {
+        "UPLOADS": json.dumps(specs),
+        "PYTHON": python,
+        "REPO": hf_repo,
+        "LABEL": label,
+        "JOB": job,
+        "LOG_DEST": log_dest,
+        "UPLOAD_SECS": UPLOAD_SECS,
+        "HOLD_SECS": HOLD_SECS,
+        "HOLD_MINS": HOLD_SECS // 60,
+        "READ_SECS": READ_SECS,
+    }.items():
+        text = text.replace(f"@{key}@", str(value))
+    return text
+
+
+class JobWatch:
+    """The launcher's view of a pod job that ends with exit_trap().
+
+    for _ in watch.polls(60):  run watch.command on the pod, pass its output to watch.read()
+    """
+
+    def __init__(self, pods: PodGuard, pod_id: str, host: str, port: int, *, job: str, max_secs: int) -> None:
+        self.pods, self.pod_id, self.host, self.port, self.job = pods, pod_id, host, port, job
+        # Counted from the launch, like the pod's own `timeout`, not from the search for a GPU.
+        self.deadline = time.time() + max_secs + UPLOAD_SECS + READ_SECS + SLACK_SECS
+        self.late_polls = 0
+        self.holding = False
+
+    def polls(self, every: int):
+        """Sleep and yield until the job is overdue, then let go of the pod."""
+        while not self.overdue():
+            time.sleep(every)
+            yield
+        self.give_up()
+
+    def overdue(self) -> bool:
+        """Past the deadline, and still not finished after 3 more looks: a laptop that slept
+        through the deadline must not terminate the pod without having looked at it."""
+        if time.time() >= self.deadline:
+            self.late_polls += 1
+        return self.late_polls > 3
+
+    def give_up(self) -> None:
+        """Call when overdue: the pod may be terminated now."""
+        print(f"[CRITICAL] Pod {self.pod_id} did not finish {self.job} in time; terminating it.", flush=True)
+        self.pods.release(self.pod_id)
+
+    @property
+    def command(self) -> str:
+        """Remote shell command that prints the state for read()."""
+        base = f"/workspace/{self.job}"
+        return (
+            f"if [ -f {base}.rc ]; then echo DONE:$(cat {base}.rc); fi; "
+            f"if [ -f {base}.upload_failed ]; then "
+            f"echo UPLOAD_FAILED:$(( $(cat {base}.upload_failed) - $(date +%s) )); fi; "
+        )
+
+    def read(self, out: str) -> int | None:
+        """The job's exit code once the pod may be terminated, else None."""
+        state = dict(re.findall(r"^(DONE|UPLOAD_FAILED):(-?\d+)\s*$", out, re.M))
+        rc = int(state["DONE"]) if "DONE" in state else None
+        if "UPLOAD_FAILED" not in state:
+            if self.holding:
+                print(f"[runpod] Pod {self.pod_id} has uploaded its results after all.", flush=True)
+                self.holding = False
+                self.pods.release(self.pod_id)
+            return rc
+        if rc is not None:
+            print(
+                f"[CRITICAL] Pod {self.pod_id} could not upload its results within {HOLD_SECS // 60} minutes. "
+                "What was not copied by hand is lost.",
+                flush=True,
+            )
+            self.pods.release(self.pod_id)
+            return rc or RC_NOT_SAVED
+        if not self.holding:
+            self.holding, self.late_polls = True, 0
+            left = max(0, int(state["UPLOAD_FAILED"]))
+            self.deadline = max(self.deadline, time.time() + left + READ_SECS + SLACK_SECS)
+            self.pods.hold(
+                self.pod_id,
+                f"[CRITICAL] The results of {self.job} are NOT uploaded and exist only on pod {self.pod_id}. "
+                f"The pod keeps retrying and billing for {left // 60} more minutes, then terminates itself. "
+                f"Copy them now: scp -r -P {self.port} root@{self.host}:/workspace/loopedqwen/runs . "
+                "(Ctrl-C ends this launcher, not the pod.)",
+            )
+        return None
+
+    def gone(self) -> int:
+        """The pod no longer exists and no exit code was read."""
+        self.pods.release(self.pod_id)
+        self.pods.forget(self.pod_id)
+        print(
+            f"[WARNING] Pod {self.pod_id} is gone and its exit code was never read (did this machine sleep?). "
+            f"Check the {self.job} log and the results on Hugging Face.",
+            flush=True,
+        )
+        return RC_UNKNOWN
