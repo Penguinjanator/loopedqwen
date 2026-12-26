@@ -800,5 +800,16 @@ class TrainEndOfJobTest(EndOfJobChecks, RemoteJobCase):
     log = "v3_runs/train_pod_1b.log"
 
 
+class UncappedEndOfJobTest(EndOfJobChecks, RemoteJobCase):
+    module = "runpod_vllm_uncapped"
+
+    @property
+    def results(self) -> dict[str, str]:
+        out = str(self.tmp / "out").lstrip("/")  # the runner uses its --local-out as the folder name on the pod too
+        return {f"{out}/a_T2.jsonl": "v3_runs/vllm_eval_stage1a_80k/a_T2.jsonl"}
+
+    log = "v3_runs/vllm_eval_stage1a_80k/vllm_uncapped_80k.log"
+
+
 if __name__ == "__main__":
     unittest.main()

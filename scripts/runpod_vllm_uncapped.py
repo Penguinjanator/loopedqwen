@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runpod_lifecycle import PodGuard
+from runpod_lifecycle import JobWatch, PodGuard, exit_trap
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -247,6 +247,14 @@ mv runs/v3_bugopt/eval_ckpt/{args.ckpt_hf_prefix}/* runs/v3_bugopt/eval_ckpt/
   --hf-repo {args.hf_repo} \\
   --hf-out-prefix {args.hf_out_prefix}"""
 
+        end_of_job = exit_trap(
+            "vllm_uncapped",
+            label=args.label,
+            hf_repo=args.hf_repo,
+            uploads=[(args.local_out, args.hf_out_prefix, "*")],
+            log_dest=f"{args.hf_out_prefix}/vllm_{args.label}.log",
+            python="/opt/vllm/bin/python",
+        )
         remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
 if [ -f /etc/rp_environment ]; then set -a; source /etc/rp_environment; set +a; fi
@@ -258,44 +266,7 @@ if [ -r /proc/1/environ ]; then
   eval "$(tr '\\0' '\\n' < /proc/1/environ | grep -E '^(GITHUB_TOKEN|HF_TOKEN|RUNPOD_API_KEY|RUNPOD_POD_ID)=' | sed 's/^/export /')" || true
 fi
 
-self_terminate() {{
-  local ec=$?
-  echo "$ec" > /workspace/vllm_uncapped.rc
-  echo "[{args.label}] Exiting ($ec). Uploading results to HF & self-terminating pod ${{RUNPOD_POD_ID:-unknown}}..."
-  /opt/vllm/bin/python -c "
-import os, json, urllib.request
-from pathlib import Path
-try:
-    from huggingface_hub import HfApi
-    api = HfApi()
-    out_d = Path('/workspace/loopedqwen/{args.local_out}')
-    if out_d.exists():
-        for p in out_d.glob('*'):
-            if p.is_file():
-                api.upload_file(path_or_fileobj=str(p), path_in_repo=f'{args.hf_out_prefix}/{{p.name}}', repo_id='{args.hf_repo}')
-    lp = Path('/workspace/vllm_uncapped.log')
-    if lp.exists():
-        api.upload_file(path_or_fileobj=str(lp), path_in_repo='{args.hf_out_prefix}/vllm_{args.label}.log', repo_id='{args.hf_repo}')
-except Exception as e:
-    print('upload warn:', e)
-key = os.environ.get('RUNPOD_API_KEY', '')
-pid = os.environ.get('RUNPOD_POD_ID', '')
-if key and pid:
-    req = urllib.request.Request(
-        f'https://api.runpod.io/graphql?api_key={{key}}',
-        data=json.dumps({{'query': 'mutation(\\$id: String!) {{ podTerminate(input: {{podId: \\$id}}) }}', 'variables': {{'id': pid}}}}).encode(),
-        headers={{'Content-Type': 'application/json', 'User-Agent': 'v3-vllm-uncapped-self-terminate'}},
-    )
-    try:
-        urllib.request.urlopen(req, timeout=20).read()
-        print('[{args.label}] Self-terminated pod', pid)
-    except Exception as e:
-        print('[{args.label}] Self-terminate error:', e)
-" || true
-}}
-trap 'exit 143' TERM INT
-trap self_terminate EXIT
-
+{end_of_job}
 cd /workspace/loopedqwen
 {dl_and_run_block}
 """
@@ -310,30 +281,25 @@ cd /workspace/loopedqwen
 
         print(f"[{args.label}] Detached 80k worker active on pod {pod_id} (passes={args.passes}, cap={args.max_mins}m)!", flush=True)
 
-        deadline = time.time() + max_secs + 240
-        rc_final = 0
-        while time.time() < deadline:
-            time.sleep(30)
+        rc_final = 1
+        watch = JobWatch(pods, pod_id, host, port, job="vllm_uncapped", max_secs=max_secs)
+        for _ in watch.polls(30):
             if not pod_alive_safe(api_key, pod_id):
-                print(f"[poll {(time.time()-t0)/60:.1f}m] [{args.label}] Pod {pod_id} self-terminated cleanly!", flush=True)
-                pods.forget(pod_id)
+                print(f"[poll {(time.time()-t0)/60:.1f}m] [{args.label}] Pod {pod_id} no longer exists.", flush=True)
+                rc_final = watch.gone()
                 break
             try:
                 out = ssh_capture(
                     host,
                     port,
-                    "if [ -f /workspace/vllm_uncapped.rc ]; then echo DONE:$(cat /workspace/vllm_uncapped.rc); fi; "
-                    "grep -E '(>>>|<<<|\\[RESULT|\\[TOURNAMENT|\\[queue|\\[smoke|\\[stream|\\[LoopCD)' /workspace/vllm_uncapped.log 2>/dev/null | tail -n 4 || tail -n 4 /workspace/vllm_uncapped.log 2>/dev/null || true",
+                    watch.command + "grep -E '(>>>|<<<|\\[RESULT|\\[TOURNAMENT|\\[queue|\\[smoke|\\[stream|\\[LoopCD)' /workspace/vllm_uncapped.log 2>/dev/null | tail -n 4 || tail -n 4 /workspace/vllm_uncapped.log 2>/dev/null || true",
                 )
             except Exception as exc:
                 print(f"[poll {(time.time()-t0)/60:.1f}m] [{args.label}] SSH transient ({exc})", flush=True)
                 continue
             lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-            done_rc = None
-            for ln in lines:
-                if ln.startswith("DONE:"):
-                    done_rc = int(ln.split(":", 1)[1])
-            tail = " | ".join(ln for ln in lines if not ln.startswith("DONE:"))[-280:]
+            done_rc = watch.read(out)
+            tail = " | ".join(ln for ln in lines if not ln.startswith(("DONE:", "UPLOAD_FAILED:")))[-280:]
             print(f"[poll {(time.time()-t0)/60:.1f}m] [{args.label}] {tail}", flush=True)
             if done_rc is not None:
                 rc_final = done_rc
