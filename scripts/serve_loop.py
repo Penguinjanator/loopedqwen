@@ -61,6 +61,7 @@ def _build_modes(prefix: str) -> dict[str, tuple[bool, str]]:
 class FixedModel:
     is_batchable = False
     draft_model = None
+    processor = None  # read by mlx-lm 0.32.1 and newer; None means no image input
 
     def __init__(self, args):
         self.cli_args = args
@@ -282,7 +283,8 @@ class BenchmarkAPI(APIHandler):
 
         def _generate() -> tuple[list[int], str, list[int], float]:
             # Same prompt as on the normal path; also caps args.max_tokens to the context.
-            prompt_ids, *_, state = generator._tokenize(tok, request, args)
+            # mlx-lm 0.32.1 and newer return the images of the prompt as a fifth value.
+            prompt_ids, _, _, state = generator._tokenize(tok, request, args)[:4]
             num_draft = provider.cli_args.num_draft_tokens
             think_end, think_cap = None, 0
             if args.chat_template_kwargs["enable_thinking"]:

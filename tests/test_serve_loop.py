@@ -16,6 +16,7 @@ from pathlib import Path
 
 import mlx.core as mx
 import pytest
+from mlx_lm.server import ResponseGenerator
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
@@ -32,6 +33,8 @@ from test_v2_coding_and_speculative import make_loop_cfg, make_mini_qwen38
 from train_drafter import _warmstart_mtp_from_last_fa_layer, export_merged_mtp_safetensors
 
 EOS = 511
+# mlx-lm 0.31 fails on chat prompts of less than 11 tokens, which no real template gives.
+CHAT = " ".join(f"t{i}" for i in range(12, 156, 12))
 THINKING, PLAIN = "qwen38-t3-xhigh", "qwen38-t3-off"
 
 
@@ -64,7 +67,7 @@ class Server:
 
     def post(self, path: str = "/v1/chat/completions", **body) -> tuple[int, dict]:
         if path.endswith("chat/completions"):
-            body.setdefault("messages", [{"role": "user", "content": "t12 t24 t36 t48"}])
+            body.setdefault("messages", [{"role": "user", "content": CHAT}])
         body.setdefault("model", PLAIN)
         body.setdefault("max_tokens", 12)
         req = urllib.request.Request(
@@ -132,8 +135,8 @@ def test_normal_path_works_with_the_installed_mlx_lm(serve):
     assert body["usage"]["completion_tokens"] == 12
     assert body["choices"][0]["message"]["content"].startswith("t")
     s.close()
-    assert s.generator.generation_available() is False
-    assert s.generator._generation_failed is False  # no exception while stopping
+    assert not s.generator._generation_thread.is_alive()
+    assert getattr(s.generator, "_generation_failed", False) is False  # no exception while stopping
 
 
 def test_mtp_and_normal_requests_share_the_generation_thread(serve):
@@ -148,7 +151,7 @@ def test_mtp_and_normal_requests_share_the_generation_thread(serve):
 
     model.forward = spy
     requests = [
-        {"messages": [{"role": "user", "content": f"t{10 + i} t{20 + i} t{30 + i}"}], **kw}
+        {"messages": [{"role": "user", "content": f"t{10 + i} t{20 + i} {CHAT}"}], **kw}
         for i in range(3)
         for kw in ({}, {"tools": [{"type": "function", "function": {"name": "x"}}]})
     ]
@@ -230,7 +233,7 @@ def test_mtp_path_reads_the_same_prompt_as_the_normal_path(serve):
     # A stop word that never appears sends the same request through the normal path.
     for body in (
         {"path": "/v1/completions", "prompt": "t12 t24 t36"},
-        {"messages": [{"role": "user", "content": [{"type": "text", "text": "t12 t24 t36"}]}]},
+        {"messages": [{"role": "user", "content": [{"type": "text", "text": CHAT}]}]},
         {"model": THINKING, "chat_template_kwargs": {"enable_thinking": False}},
         {"model": PLAIN, "chat_template_kwargs": {"enable_thinking": True}},
     ):
@@ -258,9 +261,15 @@ def test_thinking_leaves_room_for_an_answer(serve):
         assert reply["usage"]["completion_tokens"] == max_tokens
 
 
-def test_unfinished_thinking_is_not_the_answer(serve):
+@pytest.mark.parametrize("newer_mlx_lm", [False, True])
+def test_unfinished_thinking_is_not_the_answer(serve, monkeypatch, newer_mlx_lm):
+    if newer_mlx_lm:  # 0.32.1 added the images of the prompt after the initial state
+        tokenize = ResponseGenerator._tokenize
+        monkeypatch.setattr(ResponseGenerator, "_tokenize", lambda *a: (*tokenize(*a)[:4], None))
     s = serve("--think-cap", "0")
-    _, reply = s.post(model=THINKING)
+    assert s.provider.processor is None  # read by 0.32.1 and newer for every chat request
+    status, reply = s.post(model=THINKING)
+    assert status == 200, reply
     choice = reply["choices"][0]
     assert choice["finish_reason"] == "length"
     assert choice["message"]["content"] == ""
