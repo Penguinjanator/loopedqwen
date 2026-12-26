@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from runpod_lifecycle import JobWatch, PodGuard, exit_trap, pod_cutoff
+from runpod_lifecycle import LIMIT_NOTE, JobWatch, PodGuard, exit_trap, pod_cutoff
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     read_gh_token,
@@ -49,7 +49,7 @@ def main() -> None:
     ap.add_argument("--rlvr-prompts", type=int, default=280)
     ap.add_argument("--steps-rlvr", type=int, default=160)
     ap.add_argument("--steps-mtp", type=int, default=80)
-    ap.add_argument("--max-hours", type=float, default=7.8, help="Hard self-destruct ceiling")
+    ap.add_argument("--max-hours", type=float, default=7.8, help="Hard time limit of the job on the pod. " + LIMIT_NOTE)
     ap.add_argument("--eval-only", action="store_true", help="Skip SFT/RLVR and run focused v4.1 + v3.1 eval + MTP drafter")
     ap.add_argument("--only-arms", default="v41_t3_cd015,v31_t3_cd015,v41_d1_lora,v41_t2_cd020")
     ap.add_argument("--worker-order", default="w3,w1,w2")

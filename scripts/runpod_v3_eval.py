@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runpod_lifecycle import RUN_TAG, JobWatch, PodGuard, exit_trap, pod_cutoff
+from runpod_lifecycle import RUN_TAG, LIMIT_NOTE, JobWatch, PodGuard, exit_trap, pod_cutoff
 from runpod_v3_smoke import (
     read_gh_token,
     read_hf_token,
@@ -85,7 +85,7 @@ def main() -> None:
     ap.add_argument("--passes", default="1,2")
     ap.add_argument("--include-aime", action="store_true")
     ap.add_argument("--batch-size", type=int, default=8)
-    ap.add_argument("--max-mins", type=int, default=90)
+    ap.add_argument("--max-mins", type=int, default=90, help="Time limit of the evals on the pod. " + LIMIT_NOTE)
     ap.add_argument("--local-out", default="runs/v3_bugopt/eval_stage1a_600")
     ap.add_argument("--attach-pod-id", default=None)
     ap.add_argument("--attach-host", default=None)

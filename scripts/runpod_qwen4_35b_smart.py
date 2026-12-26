@@ -36,7 +36,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from runpod_lifecycle import JobWatch, PodGuard, base_pod_name, create_pod_once, exit_trap, pod_cutoff
+from runpod_lifecycle import LIMIT_NOTE, JobWatch, PodGuard, base_pod_name, create_pod_once, exit_trap, pod_cutoff
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -117,7 +117,7 @@ def main() -> None:
     ap.add_argument("--steps-phase-b", type=int, default=750)
     ap.add_argument("--rlvr-prompts", type=int, default=260)
     ap.add_argument("--steps-rlvr", type=int, default=150)
-    ap.add_argument("--max-hours", type=float, default=8.5, help="Hard self-destruct ceiling")
+    ap.add_argument("--max-hours", type=float, default=8.5, help="Hard time limit of the job on the pod. " + LIMIT_NOTE)
     ap.add_argument("--skip-distill", action="store_true")
     ap.add_argument("--eval-only", action="store_true")
     ap.add_argument("--wait-for-hf-ckpt", action="store_true", help="Run stock_t1 immediately (if requested), then poll HF for stage2_sft checkpoint before remaining arms")

@@ -251,6 +251,11 @@ class PodGuard:
 UPLOAD_SECS = 45 * 60  # time for the first upload attempts after the job has ended
 HOLD_SECS = 2 * 3600  # how long a pod whose upload failed is kept, still retrying
 READ_SECS = 180  # how long the pod waits so that the launcher can read the exit code
+# For the --help of the time limits; no percent signs (argparse).
+LIMIT_NOTE = (
+    f"This limits the job, not the bill: saving the results can add up to {UPLOAD_SECS // 60} minutes, and "
+    f"{HOLD_SECS // 3600} more hours if they cannot be uploaded (the launcher says so)"
+)
 SLACK_SECS = 900  # includes the time the pod gives a job that ignores its time limit
 
 RC_NOT_SAVED = 4  # the job ended well, but its results could not be uploaded

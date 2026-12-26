@@ -3,7 +3,8 @@
 
 Executes end-to-end on a single 1x NVIDIA H200 (141 GB) pod (`jasontitus/loopedqwen-v3:cu128`
 for MLX-CUDA training + isolated `/opt/vllm` `vllm==0.34.0` for rollout & 6-arm evaluation),
-under a strict hard wall-clock & dollar budget (`<= $24`, dual pod self-termination kill-switches):
+under a hard time limit for the job (`--max-hours`; about `$24` with the time to save the results, up to
+two hours more if they cannot be uploaded) and dual pod self-termination kill-switches:
 
   * Stage 0 (Pod Preflight + Unit Parity Gate):
       Verifies CUDA >= 580 driver, `mlx.cuda.is_available()`, `vllm==0.34.0`, and runs
@@ -46,7 +47,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from runpod_lifecycle import JobWatch, PodGuard, exit_trap, pod_cutoff
+from runpod_lifecycle import LIMIT_NOTE, JobWatch, PodGuard, exit_trap, pod_cutoff
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -115,7 +116,7 @@ def main() -> None:
     ap.add_argument("--steps-rlvr", type=int, default=100)
     ap.add_argument("--steps-mtp", type=int, default=200)
     ap.add_argument("--memory-limit-gb", type=float, default=120.0)
-    ap.add_argument("--max-hours", type=float, default=4.6, help="Hard self-destruct ceiling (<$19 on H200)")
+    ap.add_argument("--max-hours", type=float, default=4.6, help="Hard time limit of the job on the pod (<$19 on H200). " + LIMIT_NOTE)
     ap.add_argument("--resume-stage3", action="store_true", help="Skip completed Stage 1A/1B/2 and resume from staged HF checkpoints directly into Stage 3 RLVR + Stage 4 Eval")
     ap.add_argument("--only-stage4", action="store_true", help="Skip completed Stage 1A/1B/2/3 RLVR and run Stage 4 10-arm vLLM evaluation first, followed by fast MTP drafter export")
     ap.add_argument("--only-arms", default="", help="Optional comma-separated subset of Stage 4 arms to run on this shard pod")

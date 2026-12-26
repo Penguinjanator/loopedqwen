@@ -795,6 +795,11 @@ class EndOfJobChecks:
         self.assertLess(pod.elapsed, 3600 + 600)
 
     # -- in the launcher ---------------------------------------------------------
+    def test_help_says_what_can_be_added_to_the_time_limit(self) -> None:
+        ended, out = self.launch(self.module, "--help")
+        self.assertEqual(ended, 0)
+        self.assertRegex(" ".join(out.split()), r"--max-(hours|mins) .*limits the job, not the bill.* 45 minutes, and 2 more hours")
+
     def test_launcher_waits_for_the_done_marker_and_returns_the_exit_code(self) -> None:
         ended, _ = self.run_launcher(lambda _cloud, t: "DONE:7" if t > 3000 else "still uploading")
         self.assertNotEqual(ended, 0)

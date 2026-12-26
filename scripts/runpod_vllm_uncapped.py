@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runpod_lifecycle import JobWatch, PodGuard, exit_trap, pod_cutoff
+from runpod_lifecycle import LIMIT_NOTE, JobWatch, PodGuard, exit_trap, pod_cutoff
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -50,7 +50,7 @@ def main() -> None:
     ap.add_argument("--cap-tokens", type=int, default=81920)
     ap.add_argument("--aime-trials", type=int, default=1)
     ap.add_argument("--clamp-pass-idx", default="", help="Optional VLLM_LOOPED_CLAMP_PASS_IDX (e.g. '2' for T=5,6 Gate 0)")
-    ap.add_argument("--max-mins", type=int, default=70)
+    ap.add_argument("--max-mins", type=int, default=70, help="Time limit of the evals on the pod. " + LIMIT_NOTE)
     ap.add_argument("--hf-out-prefix", default="v3_runs/vllm_eval_stage1a_80k")
     ap.add_argument("--local-out", default="runs/v3_bugopt/vllm_eval_stage1a_80k")
     ap.add_argument("--prev-dir", default="runs/v3_bugopt/vllm_eval_stage1a_600")

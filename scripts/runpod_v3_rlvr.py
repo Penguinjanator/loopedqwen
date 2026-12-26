@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runpod_lifecycle import JobWatch, PodGuard, exit_trap, pod_cutoff
+from runpod_lifecycle import LIMIT_NOTE, JobWatch, PodGuard, exit_trap, pod_cutoff
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -44,7 +44,7 @@ def main() -> None:
     ap.add_argument("--mtp-seq-len", type=int, default=1536)
     ap.add_argument("--mtp-only", action="store_true", help="Run Stage 3 MTP directly from HF v3_runs/stage2_rlvr/ckpt_final")
     ap.add_argument("--memory-limit-gb", type=float, default=75.0)
-    ap.add_argument("--max-hours", type=float, default=2.8)
+    ap.add_argument("--max-hours", type=float, default=2.8, help="Time limit of the job on the pod. " + LIMIT_NOTE)
     ap.add_argument("--local-out", default="runs/v3_bugopt")
     args = ap.parse_args()
 

@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Dict, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runpod_lifecycle import JobWatch, PodGuard, exit_trap, pod_cutoff
+from runpod_lifecycle import LIMIT_NOTE, JobWatch, PodGuard, exit_trap, pod_cutoff
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -245,7 +245,7 @@ def main() -> None:
     ap.add_argument("--hf-repo", default="sliderforthewin/loopedqwen-v3-staging")
     ap.add_argument("--ckpt-hf-prefix", default="v3_runs/stage1a_2k")
     ap.add_argument("--ckpt-name", default="ckpt_600")
-    ap.add_argument("--max-mins", type=int, default=75, help="Hard cap per parallel pod (~$4-$5 max each)")
+    ap.add_argument("--max-mins", type=int, default=75, help="Hard time limit of the job on each pod (~$4-$5 each). " + LIMIT_NOTE)
     ap.add_argument("--sequential", action="store_true", help="Disable 2-pod parallel split")
     ap.add_argument("--only-base-t1", action="store_true", help="Run only stock T=1 worker pod with dual kill-switches")
     ap.add_argument("--local-out", default="runs/v3_bugopt/vllm_eval_stage1a_600")

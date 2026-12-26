@@ -11,7 +11,7 @@ Belt-and-suspenders cost & reliability guarantees:
     to `sliderforthewin/loopedqwen-v3-staging` immediately via `scripts/sync_ckpt_hf.py`.
   * DUAL KILL SWITCH so the pod can NEVER be left running idle:
       1. Pod-side `trap cleanup EXIT` calls RunPod GraphQL `podTerminate($RUNPOD_POD_ID)`
-         the instant training finishes, crashes, or hits `timeout` — EVEN IF THIS MAC
+         after uploading the results once training finishes, crashes, or hits `timeout` — EVEN IF THIS MAC
          SLEEPS OR LOSES NETWORK.
       2. Local `finally:` block terminates every pod created by this run (`PodGuard`) BEFORE
          downloading final artifacts from HuggingFace to local `runs/v3_bugopt/`.
@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runpod_lifecycle import JobWatch, PodGuard, create_pod_once, exit_trap, pod_cutoff
+from runpod_lifecycle import LIMIT_NOTE, JobWatch, PodGuard, create_pod_once, exit_trap, pod_cutoff
 from runpod_v3_smoke import (
     gql,
     read_gh_token,
@@ -117,7 +117,7 @@ def main() -> None:
     ap.add_argument("--steps-1b", type=int, default=600)
     ap.add_argument("--steps-mtp", type=int, default=400)
     ap.add_argument("--memory-limit-gb", type=float, default=75.0)
-    ap.add_argument("--max-hours", type=float, default=7.5)
+    ap.add_argument("--max-hours", type=float, default=7.5, help="Time limit of the job on the pod. " + LIMIT_NOTE)
     ap.add_argument("--local-out", default="runs/v3_bugopt")
     args = ap.parse_args()
 
