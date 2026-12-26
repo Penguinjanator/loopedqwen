@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -70,13 +71,16 @@ def test_the_program_cannot_act_on_other_processes_or_files(mode, tmp_path):
     victim.write_text("data")
     try:
         program = f"""
-import os
+import ctypes, fcntl, os
 for action in (
     lambda: os.kill({other.pid}, 9),
     lambda: os.fork(),
     lambda: open("/proc/{other.pid}/environ").read(),
     lambda: os.truncate({str(victim)!r}, 0),
     lambda: os.chmod({str(victim)!r}, 0o777),
+    lambda: fcntl.fcntl(os.pipe()[0], fcntl.F_SETOWN, {other.pid}),
+    lambda: os.sched_setaffinity({other.pid}, os.sched_getaffinity(0)),
+    lambda: ctypes.CDLL(None).memfd_create(b"x", 0) >= 0 or os.stat("missing"),
     lambda: os.setuid(0) or os.listdir({str(tmp_path)!r}),
 ):
     try:
@@ -99,6 +103,30 @@ def test_limits(mode):
     assert not greedy.ok and ("MemoryError" in greedy.reason or greedy.reason == "memory")
     chatty = code_sandbox.run_python("while True: print('x' * 10**6)", timeout_s=20)
     assert not chatty.ok and len(chatty.stdout) <= code_sandbox.FILE_BYTES
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="limits of Linux")
+def test_what_rlimits_do_not_count_is_limited_too(mode, monkeypatch):
+    """Small amounts, and lower limits for the test: this must not fill the machine it runs on."""
+    monkeypatch.setattr(code_sandbox, "MEMORY_BYTES", 150 * 1024**2)
+    monkeypatch.setattr(code_sandbox, "FOLDER_BYTES", 30 * 1024**2)
+    monkeypatch.setattr(code_sandbox, "THREADS", 20)
+    wait = "\nimport time; time.sleep(15)\n"
+    shared = "import mmap\nm = mmap.mmap(-1, 300 << 20)\nfor i in range(300): m[i << 20:(i + 1) << 20] = b'x' * (1 << 20)"
+    files = "for i in range(8): open(f'f{i}', 'wb').write(b'0' * (8 << 20))"
+    folders = "import os\nfor i in range(3000): os.mkdir('d'); os.chdir('d')"
+    closed = "import os\nos.mkdir('d', 0o300)\nopen('d/f', 'w').write('x')"
+    threads = "import threading\nfor i in range(40): threading.Thread(target=threading.Event().wait, daemon=True).start()"
+    for program, limit in ((shared, "memory"), (files, "disk"), (folders, "disk"), (threads, "threads")):
+        assert code_sandbox.run_python(program + wait, timeout_s=10).stopped == limit, program
+    assert code_sandbox.run_python(closed + wait, timeout_s=3).stopped in ("disk", "timeout")  # root looks into any folder
+
+
+def test_deep_folders_are_deleted(mode, monkeypatch):
+    made, mkdtemp = [], tempfile.mkdtemp
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda *a, **k: made.append(mkdtemp(*a, **k)) or made[-1])
+    assert code_sandbox.run_python("import os\nfor i in range(1900): os.mkdir('d'); os.chdir('d')").ok
+    assert len(made) == 1 and not Path(made[0]).exists()
 
 
 def test_no_sandbox_means_no_run(monkeypatch, tmp_path):

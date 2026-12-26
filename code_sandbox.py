@@ -6,7 +6,8 @@ folder, and returns what it printed and how it ended. The program
   * cannot use the network or start other programs,
   * cannot read the home folder, tokens, the caller's environment or other processes,
   * cannot write anywhere but in its own temporary folder, which is deleted afterwards,
-  * is stopped at the time limit, at 3 GiB of memory and at 64 MiB per written file.
+  * is stopped at the time limit, at 3 GiB of memory, at 64 MiB per written file and at 256 MiB,
+    2000 files (looked at every 0.1 s) or 256 threads (Linux) in all.
 
 Linux: seccomp and Landlock (kernel 5.13 or newer, and a container that allows it); root also
 changes to a user id of its own. That alone is not enough: files that every user may read, such as
@@ -25,6 +26,9 @@ import sys
 MEMORY_BYTES = 3 * 1024**3  # heap (Linux) or resident memory (macOS)
 ADDRESS_SPACE_BYTES = 8 * 1024**3  # OpenBLAS reserves several GiB that it never uses
 FILE_BYTES = 64 * 1024**2
+FOLDER_BYTES = 256 * 1024**2
+FOLDER_FILES = 2000
+THREADS = 256
 
 
 class SandboxUnavailable(RuntimeError):
@@ -40,7 +44,7 @@ _DENIED = {
     "tkill": (200, 130), "rt_sigqueueinfo": (129, 138), "rt_tgsigqueueinfo": (297, 240),
     "pidfd_open": (434, 434), "pidfd_send_signal": (424, 424), "pidfd_getfd": (438, 438),
     "ptrace": (101, 117), "process_vm_readv": (310, 270), "process_vm_writev": (311, 271),
-    "process_madvise": (440, 440), "setpriority": (141, 140),
+    "process_madvise": (440, 440), "setpriority": (141, 140), "ioprio_set": (251, 30),
     "mount": (165, 40), "umount2": (166, 39), "pivot_root": (155, 41), "chroot": (161, 51),
     "unshare": (272, 97), "setns": (308, 268), "open_tree": (428, 428), "move_mount": (429, 429),
     "fsopen": (430, 430), "fsconfig": (431, 431), "fsmount": (432, 432), "fspick": (433, 433),
@@ -52,16 +56,22 @@ _DENIED = {
     "swapon": (167, 224), "swapoff": (168, 225), "sethostname": (170, 161),
     "setdomainname": (171, 162), "settimeofday": (164, 170), "clock_settime": (227, 112),
     "adjtimex": (159, 171), "acct": (163, 89), "quotactl": (179, 60),
+    # memory and disk that no limit counts
+    "memfd_create": (319, 279), "memfd_secret": (447, 447), "fallocate": (285, 47),
     "shmget": (29, 194), "shmctl": (31, 195), "shmat": (30, 196), "msgget": (68, 186),
     "semget": (64, 190), "mq_open": (240, 180),
     # Landlock does not cover these on every kernel
     "truncate": (76, 45), "chmod": (90, None), "fchmodat": (268, 53), "fchmodat2": (452, 452),
     "chown": (92, None), "lchown": (94, None), "fchownat": (260, 54),
     "setxattr": (188, 5), "lsetxattr": (189, 6), "removexattr": (197, 14), "lremovexattr": (198, 15),
+    "setxattrat": (463, 463), "removexattrat": (466, 466), "file_setattr": (469, 469),
 }
 _CLONE = (56, 220)
 _CLONE3 = (435, 435)
-_OWN_PID_ONLY = ((62, 129), (234, 131), (302, 261))  # kill, tgkill, prlimit64
+# kill, tgkill, prlimit64, sched_setaffinity, sched_setscheduler, sched_setparam, sched_setattr
+_OWN_PID_ONLY = ((62, 129), (234, 131), (302, 261), (203, 122), (144, 119), (142, 118), (314, 274))
+_FCNTL = (72, 25)
+_FCNTL_DENIED = (8, 15)  # F_SETOWN, F_SETOWN_EX: a pipe then sends signals to any process of this user
 _MACHINES = {"x86_64": (0, 0xC000003E), "aarch64": (1, 0xC00000B7)}
 
 
@@ -111,6 +121,8 @@ def _install_seccomp(libc):
     for numbers in _OWN_PID_ONLY:
         prog += [(jeq, 0, 5, numbers[col]), (load, 0, 0, 16), (jeq, 1, 0, 0),
                  (jeq, 0, 1, os.getpid()), (ret, 0, 0, allow), (ret, 0, 0, eperm)]
+    prog += [(jeq, 0, 5, _FCNTL[col]), (load, 0, 0, 24), (jeq, 1, 0, _FCNTL_DENIED[0]),
+             (jeq, 0, 1, _FCNTL_DENIED[1]), (ret, 0, 0, eperm), (ret, 0, 0, allow)]
     prog.append((ret, 0, 0, allow))
 
     class Insn(ctypes.Structure):
@@ -174,7 +186,7 @@ def _launch(spec):
     status_fd = spec["status_fd"]
     os.set_inheritable(status_fd, False)
     try:
-        limits = [("RLIMIT_CORE", 0), ("RLIMIT_FSIZE", FILE_BYTES), ("RLIMIT_NOFILE", 256),
+        limits = [("RLIMIT_CORE", 0), ("RLIMIT_FSIZE", FILE_BYTES), ("RLIMIT_NOFILE", 64),
                   ("RLIMIT_CPU", spec["cpu_s"])]
         if sys.platform.startswith("linux"):
             limits += [("RLIMIT_DATA", MEMORY_BYTES), ("RLIMIT_AS", ADDRESS_SPACE_BYTES)]
@@ -209,7 +221,9 @@ if __name__ == "__main__":
 # ---------------------------------------------------------------------------
 # Parent side
 # ---------------------------------------------------------------------------
-import random  # noqa: E402  (the child does not pay for these)
+import contextlib  # noqa: E402  (the child does not pay for these)
+import random  # noqa: E402
+import shutil  # noqa: E402
 import signal  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
@@ -223,7 +237,7 @@ class SandboxResult(NamedTuple):
     returncode: Optional[int]  # None when the program was stopped at a limit
     stdout: str
     stderr: str
-    stopped: str  # "", "timeout" or "memory"
+    stopped: str  # "", "timeout", "memory", "threads" or "disk"
     seconds: float  # without the time the sandbox needs to start
 
     @property
@@ -294,8 +308,60 @@ def _group_memory(pgid: int) -> int:
     return 1024 * sum(int(r[1]) for r in rows if len(r) == 2 and r[0] == str(pgid))
 
 
+def _process_limit(pid: int, mode: str) -> str:
+    """"memory" or "threads" when the program has too much of it. On Linux RLIMIT_DATA leaves out shared memory."""
+    if mode == "seatbelt":
+        return "memory" if _group_memory(pid) > MEMORY_BYTES else ""
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+    except OSError:
+        return ""
+    fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+    if 1024 * int(fields.get("VmRSS", "0").split()[0]) > MEMORY_BYTES:  # no VmRSS once it has ended
+        return "memory"
+    return "threads" if int(fields.get("Threads", "1")) > THREADS else ""
+
+
+def _folder_limit(folder: str) -> str:
+    """"disk" when the program has written too much, or made a folder that cannot be looked into."""
+    size = count = 0
+    waiting = [folder]
+    while waiting:
+        try:
+            with os.scandir(waiting.pop()) as entries:
+                for entry in entries:
+                    count += 1
+                    try:
+                        size += entry.stat(follow_symlinks=False).st_blocks * 512
+                    except FileNotFoundError:
+                        continue
+                    if size > FOLDER_BYTES or count > FOLDER_FILES:
+                        return "disk"
+                    if entry.is_dir(follow_symlinks=False):
+                        waiting.append(entry.path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return "disk"
+    return ""
+
+
+@contextlib.contextmanager
+def _temporary_folder():
+    """Deleted whatever the program left in it: Python's own way gives up on very deep folders."""
+    outer = tempfile.mkdtemp(prefix="sandbox_")
+    try:
+        yield outer
+    finally:
+        try:
+            shutil.rmtree(outer)
+        except (OSError, RecursionError):
+            for command in (["chmod", "-R", "u+rwX"], ["rm", "-rf"]):
+                subprocess.run([*command, outer], stderr=subprocess.DEVNULL)
+
+
 def _run(mode: str, source: str, stdin: str, timeout_s: float, files: Dict[str, str]) -> SandboxResult:
-    with tempfile.TemporaryDirectory(prefix="sandbox_") as outer:
+    with _temporary_folder() as outer:
         work = os.path.join(os.path.realpath(outer), "work")
         os.mkdir(work)
         for name, text in {**files, "main.py": source}.items():
@@ -334,16 +400,15 @@ def _run(mode: str, source: str, stdin: str, timeout_s: float, files: Dict[str, 
             started = time.perf_counter()
             deadline = started + timeout_s
             while True:
-                step = min(0.1, deadline - time.perf_counter()) if mode == "seatbelt" else deadline - time.perf_counter()
                 try:
-                    proc.wait(timeout=max(step, 0.001))
+                    proc.wait(timeout=max(min(0.1, deadline - time.perf_counter()), 0.001))
                     break
                 except subprocess.TimeoutExpired:
                     if time.perf_counter() >= deadline:
                         stopped = "timeout"
-                        break
-                    if mode == "seatbelt" and _group_memory(proc.pid) > MEMORY_BYTES:
-                        stopped = "memory"
+                    else:
+                        stopped = _process_limit(proc.pid, mode) or _folder_limit(work)
+                    if stopped:
                         break
             seconds = time.perf_counter() - started
         finally:
