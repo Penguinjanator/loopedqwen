@@ -984,21 +984,22 @@ class LoopedQwen38(nn.Module):
         for step in self.core_steps:
             step.bind_pass_context(0, 0, max_slot=max_slot)
 
-        def _make_t1_core_runner(step_obj: CoreStep, mask_arg):
-            def _fn(x_in: mx.array):
-                step_obj.bind_pass_context(0, 0, max_slot=max_slot)
-                return step_obj.layer(x_in, mask=mask_arg, cache=None)
-            return _fn
+        def _run_t1_layer(step_obj: CoreStep, x_in: mx.array, mask_arg):
+            # Re-bound here so that the recomputation in backward sees slot 0 too.
+            step_obj.bind_pass_context(0, 0, max_slot=max_slot)
+            return step_obj.layer(x_in, mask=mask_arg, cache=None)
 
         fa_mask, ssm_mask = self._masks(anchor, self.core_layers, [None] * len(self.core_layers))
         out = anchor
         for i, step in enumerate(self.core_steps):
             mask = ssm_mask if step.layer.is_linear else fa_mask
             if ckpt:
-                out = mx.checkpoint(_make_t1_core_runner(step, mask))(out)
+                # Raw mx.checkpoint would give the LoRA weights inside the layer no gradient.
+                out = checkpoint_module(
+                    step.layer, lambda x_in, m, _s=step: _run_t1_layer(_s, x_in, m)
+                )(out, mask)
             else:
-                step.bind_pass_context(0, 0, max_slot=max_slot)
-                out = step.layer(out, mask=mask, cache=None)
+                out = _run_t1_layer(step, out, mask)
             lid = cfg.core_start + i
             if cap_set is not None and lid in cap_set:
                 bridge = self.dflash_bridges.get(f"layer_{lid}")

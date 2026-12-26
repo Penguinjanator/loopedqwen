@@ -1219,20 +1219,21 @@ class LoopedQwen38Flash(nn.Module):
         for step in self.core_steps:
             step.bind_pass_context(0, 0, max_slot=max_slot)
 
-        def _make_t1_core_runner(step_obj: FlashCoreStep, ssm_m):
-            def _fn(x_in: mx.array):
-                step_obj.bind_pass_context(0, 0, max_slot=max_slot)
-                return step_obj.layer(x_in, input_ids=None, ssm_mask=ssm_m, cache=None)
-            return _fn
+        def _run_t1_layer(step_obj: FlashCoreStep, x_in: mx.array, ssm_m):
+            # Re-bound here so that the recomputation in backward sees slot 0 too.
+            step_obj.bind_pass_context(0, 0, max_slot=max_slot)
+            return step_obj.layer(x_in, input_ids=None, ssm_mask=ssm_m, cache=None)
 
         ssm_mask = self._ssm_mask(anchor, self.core_layers, [None] * len(self.core_layers))
         out = anchor
         for i, step in enumerate(self.core_steps):
             if ckpt and "ple" not in step.layer:
-                out = mx.checkpoint(_make_t1_core_runner(step, ssm_mask))(out)
+                # Raw mx.checkpoint would give the LoRA weights inside the layer no gradient.
+                out = checkpoint_module(
+                    step.layer, lambda x_in, m, _s=step: _run_t1_layer(_s, x_in, m)
+                )(out, ssm_mask)
             else:
-                step.bind_pass_context(0, 0, max_slot=max_slot)
-                out = step.layer(out, input_ids=None, ssm_mask=ssm_mask, cache=None)
+                out = _run_t1_layer(step, out, ssm_mask)
             lid = cfg.core_start + i
             if cap_set is not None and lid in cap_set:
                 captured[lid] = self._contract_tap(lid, out, apply_bridge=True)
