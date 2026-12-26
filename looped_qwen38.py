@@ -1715,6 +1715,14 @@ class LoopedQwen38(nn.Module):
             else:
                 weights[k] = v
 
+        if weights and all(k.startswith("dflash_bridges.") for k in weights):
+            # With strict=False this would run on a zero-initialised loop adapter.
+            raise ValueError(
+                f"{path} holds only DFlash2 bridges and no loop adapter: train_drafter.py "
+                "--mode dflash_bridge used to save it that way. Run it again, or add these "
+                "tensors to the adapter they were trained on."
+            )
+
         if strict:
             missing = set(current) - set(weights)
             unexpected = set(weights) - set(current)

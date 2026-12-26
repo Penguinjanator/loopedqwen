@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import mlx.core as mx
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -22,9 +23,13 @@ from test_v2_coding_and_speculative import make_loop_cfg, make_mini_qwen38
 
 def test_bridge_checkpoint_keeps_the_loop_adapter(tmp_path, monkeypatch):
     src = tmp_path / "ckpt.safetensors"
-    model = LoopedQwen38(make_mini_qwen38(quantize_8bit=False, seed=21), make_loop_cfg(num_passes=2))
+    model = LoopedQwen38(make_mini_qwen38(quantize_8bit=False, seed=21), make_loop_cfg(num_passes=3))
     perturb(model, scale=1e-2, seed=8)
-    model.save_adapters(str(src), extra={"T_max": 3})
+    model.save_adapters(str(src), extra={"T_max": 3, "step": 600})
+    # Adapters saved before LoopCD do not name an omega, and loaders then pick their default.
+    src_meta = json.loads(src.with_suffix(".json").read_text())
+    del src_meta["loop_config"]["loop_cd_omega"]
+    src.with_suffix(".json").write_text(json.dumps(src_meta))
 
     monkeypatch.setattr("mlx_lm.load", lambda path: (make_mini_qwen38(quantize_8bit=False, seed=21), None))
     monkeypatch.setattr(
@@ -48,5 +53,20 @@ def test_bridge_checkpoint_keeps_the_loop_adapter(tmp_path, monkeypatch):
 
     meta = json.loads(dst.with_suffix(".json").read_text())
     assert meta["T_max"] == 3  # the depth the adapter was trained for, not max_passes
+    src_meta["loop_config"]["enable_dflash_bridges"] = True
+    assert meta == src_meta
     served = LoopedQwen38(make_mini_qwen38(quantize_8bit=False, seed=21), LoopConfig.from_metadata(meta))
     served.load_adapters(str(dst), strict=True)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_file_with_bridges_only_is_refused(tmp_path, strict):
+    # Older versions of the script saved these; serve_loop.py loads with strict=False.
+    cfg = make_loop_cfg(num_passes=2)
+    cfg.enable_dflash_bridges = True
+    model = LoopedQwen38(make_mini_qwen38(quantize_8bit=False, seed=21), cfg)
+    bridges = {k: v for k, v in model.trainable_state().items() if k.startswith("dflash_bridges.")}
+    assert bridges
+    mx.save_safetensors(str(tmp_path / "old.safetensors"), bridges)
+    with pytest.raises(ValueError, match="only DFlash2 bridges"):
+        model.load_adapters(str(tmp_path / "old.safetensors"), strict=strict)

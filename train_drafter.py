@@ -175,8 +175,8 @@ def main():
 
     base, tok = load(args.model)
     meta_path = Path(args.checkpoint).with_suffix(".json")
-    if meta_path.is_file():
-        meta = json.loads(meta_path.read_text())
+    meta = json.loads(meta_path.read_text()) if meta_path.is_file() else None
+    if meta is not None:
         cfg = LoopConfig.from_metadata(
             meta,
             num_passes=args.depth,
@@ -362,12 +362,16 @@ def main():
                 print(f"dflash_bridge step {step:4d} rel_mse={loss.item():.5f}", flush=True)
 
         dst_ckpt = out_dir / "ckpt_with_dflash_bridges.safetensors"
-        # Only bridges were trained, but the file replaces the checkpoint it came from.
-        model.save_adapters(
-            str(dst_ckpt),
-            extra={"T_max": cfg.t_max} if cfg.t_max is not None else None,
-            keys=adapter_keys,
-        )
+        # Only bridges were trained, but the file replaces the checkpoint it came from: it
+        # holds all of the adapter and the same metadata, so every loader treats it the same.
+        extra = None
+        if meta is not None:
+            extra = {
+                **meta,
+                "version": meta.get("version", 1),
+                "loop_config": {**meta.get("loop_config", meta), "enable_dflash_bridges": True},
+            }
+        model.save_adapters(str(dst_ckpt), extra=extra, keys=adapter_keys)
         print(f"saved bridged adapter checkpoint -> {dst_ckpt}", flush=True)
 
 
