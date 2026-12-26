@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NEXT_ROOT = Path("/Volumes/Mover/model-work/loopedqwen-next")
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from runpod_lifecycle import PodCreateUnknown, PodGuard, create_pod_once
+from runpod_lifecycle import RC_NOT_SAVED, RC_UNKNOWN, PodCreateUnknown, PodGuard, create_pod_once
 from runpod_v3_eval import scp_from, scp_to
 from runpod_v3_smoke import (
     gql,
@@ -42,6 +42,12 @@ from runpod_v3_smoke import (
 from runpod_v4_open_channel import find_runpod_api_key
 
 JST = timezone(timedelta(hours=9))
+
+# The suite uploads nothing: its results exist only on the pod until the launcher has pulled them.
+# So the pod waits after the end of the suite (at most about $3), and the launcher retries.
+POD_WAIT_SECS = 45 * 60
+FINAL_SYNC_SECS = 35 * 60  # shorter, so that the pod is still there while the launcher retries
+BUDGET_SYNC_SECS = 15 * 60  # the same after the budget watchdog has fired
 
 
 def now_jst_str() -> str:
@@ -229,27 +235,27 @@ mark_phase() {{
 }}
 
 self_terminate() {{
-  local ec=$?
+  local ec=$? pause
+  set +eu
+  trap '' TERM INT  # `timeout` may still fire during the wait below, and the pod must terminate itself
   echo "$ec" > /workspace/results_zero_train/suite.rc
   echo "[q4-suite-exit] rc=$ec at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  # Give local supervisor 75 seconds (3x its 25s poll interval) to pull final logs/results before pod self-destructs
-  sleep 75 || true
-  python3 -c "
+  # The launcher terminates the pod as soon as it has pulled the results. This is for when it cannot.
+  sleep {POD_WAIT_SECS}
+  for pause in 15 60 120 300 0; do
+    python3 -c "
 import json, os, urllib.request
-key = os.environ.get('RUNPOD_API_KEY', '')
-pid = os.environ.get('RUNPOD_POD_ID', '')
-if key and pid:
-    req = urllib.request.Request(
-        f'https://api.runpod.io/graphql?api_key={{key}}',
-        data=json.dumps({{'query': 'mutation(\\$id: String!) {{ podTerminate(input: {{podId: \\$id}}) }}', 'variables': {{'id': pid}}}}).encode(),
-        headers={{'Content-Type': 'application/json', 'User-Agent': 'qwen4-zero-train-self-terminate'}},
-    )
-    try:
-        urllib.request.urlopen(req, timeout=20).read()
-        print('[q4-suite] Self-terminated pod', pid)
-    except Exception as e:
-        print('[q4-suite] Self-terminate error:', e)
-" || true
+req = urllib.request.Request(
+    'https://api.runpod.io/graphql?api_key=' + os.environ['RUNPOD_API_KEY'],
+    data=json.dumps({{'query': 'mutation(\\$id: String!) {{ podTerminate(input: {{podId: \\$id}}) }}', 'variables': {{'id': os.environ['RUNPOD_POD_ID']}}}}).encode(),
+    headers={{'Content-Type': 'application/json', 'User-Agent': 'qwen4-zero-train-self-terminate'}},
+)
+reply = json.loads(urllib.request.urlopen(req, timeout=20).read())
+if reply.get('errors'):
+    raise SystemExit('[q4-suite] Self-terminate refused: ' + str(reply['errors']))
+" && return
+    sleep $pause
+  done
 }}
 trap 'exit 143' TERM INT
 trap self_terminate EXIT
@@ -512,49 +518,100 @@ mark_phase "ALL_FOUR_EXPERIMENTS_COMPLETE"
 """
 
 
-def sync_remote_results(host: str, port: int, local_out: Path) -> None:
-    """Pull compact JSON/JSONL/checkpoint results + suite log with strict SSH/SCP timeouts (`[HIGH-1]`)."""
+def sync_remote_results(
+    host: str, port: int, local_out: Path, *, tar_s: float = 60, scp_s: float = 90, extract_s: float = 30
+) -> bool:
+    """Pull compact JSON/JSONL/checkpoint results + suite log with strict SSH/SCP timeouts (`[HIGH-1]`).
+
+    True only if everything arrived and was unpacked."""
     local_out.mkdir(parents=True, exist_ok=True)
+    tgz_local = local_out / "_sync.tgz"
+    # An own name for each attempt: the tar of an attempt that timed out may still be writing.
+    tgz_remote = f"/tmp/zero_train_sync_{int(time.time())}.tgz"
     cmd = (
-        "tar -C /workspace -czf /tmp/zero_train_sync.tgz "
+        "rm -f /tmp/zero_train_sync_*.tgz; "
+        f"tar -C /workspace -czf {tgz_remote} "
         "--exclude='_bench_cache' --exclude='frozen_splits_data.json' --exclude='candidates/*.safetensors' "
         "--exclude='ckpt_0025*' --exclude='ckpt_0075*' --exclude='ckpt_0100*' "
-        "results_zero_train zero_train_suite.log 2>/dev/null || true"
+        "results_zero_train zero_train_suite.log 2>/dev/null; "
+        "[ $? -le 1 ]"  # 1: a file changed while it was read
     )
+    scp_cmd = [
+        "scp",
+        "-4",
+        "-i",
+        str(Path.home() / ".ssh/id_ed25519"),
+        "-P",
+        str(port),
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        f"root@{host}:{tgz_remote}",
+        str(tgz_local),
+    ]
     try:
-        if ssh_run(host, port, cmd, timeout_s=60) == 0:
-            tgz_local = local_out / "_sync.tgz"
-            scp_rc = subprocess.call(
-                [
-                    "scp",
-                    "-4",
-                    "-i",
-                    str(Path.home() / ".ssh/id_ed25519"),
-                    "-P",
-                    str(port),
-                    "-o",
-                    "ConnectTimeout=15",
-                    "-o",
-                    "StrictHostKeyChecking=no",
-                    "-o",
-                    "UserKnownHostsFile=/dev/null",
-                    f"root@{host}:/tmp/zero_train_sync.tgz",
-                    str(tgz_local),
-                ],
-                timeout=90,
-            )
-            if scp_rc == 0 and tgz_local.is_file():
-                subprocess.call(["tar", "-xzf", str(tgz_local), "-C", str(local_out)], timeout=30)
-                tgz_local.unlink(missing_ok=True)
+        for step, rc in (
+            ("tar on the pod", lambda: ssh_run(host, port, cmd, timeout_s=tar_s)),
+            ("scp", lambda: subprocess.call(scp_cmd, timeout=scp_s)),
+            ("unpacking", lambda: subprocess.call(["tar", "-xzf", str(tgz_local), "-C", str(local_out)], timeout=extract_s)),
+        ):
+            code = rc()
+            if code != 0:
+                print(f"[sync warn] {step} failed (rc={code})", flush=True)
+                return False
+        return True
     except Exception as exc:
         print(f"[sync warn] {exc}", flush=True)
+        return False
+    finally:
+        tgz_local.unlink(missing_ok=True)
+
+
+def pull_final_results(pods: PodGuard, pod_id: str, host: str, port: int, local_out: Path, max_secs: int) -> bool:
+    """Retry the last sync until it worked, the pod is gone or `max_secs` have passed.
+
+    Ctrl-C meanwhile leaves the pod alone; it terminates itself (see POD_WAIT_SECS)."""
+    deadline = time.time() + max_secs
+    pods.hold(
+        pod_id,
+        f"[CRITICAL] The final results are not pulled yet and exist only on pod {pod_id}, which terminates itself "
+        f"at most {POD_WAIT_SECS // 60} minutes after the end of the suite. By hand: "
+        f"scp -r -P {port} root@{host}:/workspace/results_zero_train . (Ctrl-C ends this launcher, not the pod.)",
+    )
+    while True:
+        left = max(30.0, deadline - time.time())
+        if sync_remote_results(
+            host, port, local_out, tar_s=min(600, left), scp_s=min(900, left), extract_s=min(300, left)
+        ):
+            pods.release(pod_id)
+            return True
+        try:
+            if all(p["id"] != pod_id for p in list_my_pods(pods.api_key)):
+                print(f"[CRITICAL] Pod {pod_id} is gone before its final results were pulled.", flush=True)
+                pods.release(pod_id)
+                pods.forget(pod_id)
+                return False
+        except Exception as exc:
+            print(f"[watchdog gql warn] {exc}", flush=True)
+        if time.time() >= deadline:
+            print(
+                f"[CRITICAL] Could not pull the final results within {max_secs // 60} minutes; terminating pod "
+                f"{pod_id}. What {local_out} does not hold is lost.",
+                flush=True,
+            )
+            pods.release(pod_id)
+            return False
+        time.sleep(30)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--image", default="jasontitus/loopedqwen-v3:cu128")
     ap.add_argument("--pod-name", default="qwen4-zero-train-h200")
-    ap.add_argument("--max-usd", type=float, default=25.0, help="Hard USD ceiling (< $30 user budget)")
+    ap.add_argument("--max-usd", type=float, default=25.0, help="USD ceiling for the run (< $30 user budget); fetching the results can add up to about $3")
     ap.add_argument("--volume-gb", type=int, default=340)
     ap.add_argument(
         "--local-out",
@@ -781,7 +838,7 @@ def main() -> None:
                     f"[{now_jst_str()}] HARD BUDGET WATCHDOG TRIGGERED (${spent_usd:.2f} >= ${args.max_usd:.2f})! Syncing & terminating immediately...",
                     flush=True,
                 )
-                sync_remote_results(host, port, args.local_out)
+                pull_final_results(pods, pod_id, host, port, args.local_out, BUDGET_SYNC_SECS)
                 suite_exit_code = 124
                 break
 
@@ -813,26 +870,29 @@ def main() -> None:
                 done_rc = 1
             if done_rc == 0:
                 print(f"[{now_jst_str()}] Remote suite finished! Pulling final results before teardown...", flush=True)
-                sync_remote_results(host, port, args.local_out)
+                if not pull_final_results(pods, pod_id, host, port, args.local_out, FINAL_SYNC_SECS):
+                    suite_exit_code = RC_NOT_SAVED
+                    break
                 rc_file = args.local_out / "results_zero_train" / "suite.rc"
-                if rc_file.is_file():
-                    try:
-                        suite_exit_code = int(rc_file.read_text(encoding="utf-8").strip())
-                    except ValueError:
-                        suite_exit_code = 1
+                try:
+                    suite_exit_code = int(rc_file.read_text(encoding="utf-8").strip())
+                except (OSError, ValueError):
+                    suite_exit_code = 1
                 break
 
             try:
                 live_pods = [p for p in gql(api_key, "query { myself { pods { id } } }")["myself"]["pods"] if p["id"] == pod_id]
                 if not live_pods:
-                    print(f"[{now_jst_str()}] Pod {pod_id} already self-terminated.", flush=True)
+                    # Not suite.rc in local_out: it can be left over from an earlier run.
+                    print(f"[CRITICAL] Pod {pod_id} is gone before its final results were pulled.", flush=True)
                     pods.forget(pod_id)
+                    suite_exit_code = RC_UNKNOWN
                     break
             except Exception as exc:
                 print(f"[watchdog gql warn] {exc}", flush=True)
 
         if suite_exit_code != 0:
-            raise RuntimeError(f"Remote suite exited with non-zero rc={suite_exit_code}; check {args.local_out / 'zero_train_suite.log'}")
+            raise RuntimeError(f"Remote suite failed or its results were lost (rc={suite_exit_code}); check {args.local_out / 'zero_train_suite.log'}")
 
     finally:
         pods.close()

@@ -849,5 +849,137 @@ class Qwen4EndOfJobTest(EndOfJobChecks, RemoteJobCase):
         self.assertEqual(pod.read("qwen4_pipeline.rc"), "7")
 
 
+class ZeroTrainFinalSyncTest(ZeroTrainCase, RemoteJobCase):
+    """This suite uploads nothing: the launcher pulls the results with tar and scp."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.out = self.tmp / "out"
+        self.finished_after = 3000.0
+        self.tar_rc = lambda t: 0  # result of the remote tar, t seconds after the suite has ended
+        self.scp_rc = lambda t: 0
+        self.unpack_rc = 0
+        self.suite_rc = "0"
+        self.launched_at = None
+        self.cloud.on_ssh, self.cloud.on_scp = self.on_ssh, self.on_scp
+        run = self.cloud._run
+        self.cloud._run = lambda argv, timeout: self.unpack() if argv[0] == "tar" else run(argv, timeout)
+
+    def since_end(self) -> float:
+        return self.cloud.now - self.launched_at - self.finished_after
+
+    def on_ssh(self, cloud, cmd):
+        if "LAUNCHED_PID" in cmd:
+            self.launched_at = cloud.now
+        elif "test -f /workspace/results_zero_train/suite.rc" in cmd:
+            return (0 if self.since_end() >= 0 else 1), ""
+        elif "tar -C /workspace" in cmd:
+            self.tar_cmd = cmd
+            rc = self.tar_rc(self.since_end())
+            return (0 if "|| true" in cmd else rc), ""
+        return 0, ""
+
+    def on_scp(self, _cloud, argv):
+        if "sync" not in argv[-2]:
+            if argv[-1].endswith("run_zero_train_suite.sh"):
+                self.script = Path(argv[-2]).read_text()
+            return 0
+        rc = self.scp_rc(self.since_end())
+        if rc == 0:
+            Path(argv[-1]).write_text("archive")
+        return rc
+
+    def unpack(self):
+        if self.unpack_rc == 0 and self.since_end() >= 0 and self.suite_rc is not None:
+            (self.out / "results_zero_train").mkdir(parents=True, exist_ok=True)
+            (self.out / "results_zero_train/suite.rc").write_text(self.suite_rc)
+        return self.unpack_rc, ""
+
+    def run_suite(self) -> tuple[object, str]:
+        return self.launch("runpod_qwen4_zero_train_suite", "--local-out", str(self.out))
+
+    def test_final_sync_is_retried_until_it_worked(self) -> None:
+        def slow_link(t):
+            if 0 <= t < 900:
+                raise subprocess.TimeoutExpired("scp", 90)
+            return 0
+
+        for name, fault in (("tar_rc", lambda t: 2 if 0 <= t < 900 else 0), ("scp_rc", slow_link)):
+            with self.subTest(name), mock.patch.object(self, name, fault):
+                ended, _ = self.run_suite()
+                self.assertEqual(ended, 0)
+                self.assertGreaterEqual(self.since_end(), 900)
+                self.assertEqual(self.cloud.pods, {})
+
+    def test_lost_results_are_never_a_success(self) -> None:
+        cases = {"tar_rc": lambda t: 2, "scp_rc": lambda t: 1, "unpack_rc": 2, "suite_rc": None}
+        for name, fault in cases.items():
+            with self.subTest(name), mock.patch.object(self, name, fault):
+                ended, _ = self.run_suite()
+                self.assertIsInstance(ended, RuntimeError)
+                self.assertEqual(self.cloud.pods, {})
+                self.assertLess(self.since_end(), 45 * 60)
+
+    def test_exit_code_of_an_earlier_run_is_not_taken_for_this_one(self) -> None:
+        (self.out / "results_zero_train").mkdir(parents=True)
+        (self.out / "results_zero_train/suite.rc").write_text("0")
+
+        def vanish(cloud):
+            if self.launched_at is not None and cloud.now > self.launched_at + 600:
+                cloud.pods.clear()
+
+        self.cloud.on_sleep = vanish
+        ended, out = self.run_suite()
+        self.assertIsInstance(ended, RuntimeError)
+        self.assertIn("gone before its final results were pulled", out)
+
+    def test_ctrl_c_during_the_final_sync_leaves_the_pod_alone(self) -> None:
+        def ctrl_c(t):
+            if t >= 0:
+                raise KeyboardInterrupt
+            return 0
+
+        self.scp_rc = ctrl_c
+        ended, out = self.run_suite()
+        self.assertIsInstance(ended, KeyboardInterrupt)
+        self.assertEqual(len(self.cloud.pods), 1)
+        self.assertRegex(out.splitlines()[-1], r"not pulled yet.*scp -r -P 2222 root@192.0.2.1")
+
+    def test_remote_tar_reports_whether_it_worked(self) -> None:
+        self.run_suite()
+        pod = FakePod(self.tmp / "box", self.script)
+        cmd = self.tar_cmd.replace("/tmp/zero", f"{pod.ws}/zero")
+        self.assertNotEqual(pod.bash(cmd).returncode, 0)  # nothing there to pack
+        pod.bash("mkdir /workspace/results_zero_train; echo 0 > /workspace/results_zero_train/suite.rc")
+        pod.bash("echo log > /workspace/zero_train_suite.log")
+        self.assertEqual(pod.bash(cmd).returncode, 0)
+        self.assertIn("results_zero_train/suite.rc", pod.bash("tar -tzf /workspace/zero_*.tgz").stdout)
+
+    def test_budget_watchdog_ends_the_run_also_when_the_sync_fails(self) -> None:
+        self.finished_after, self.scp_rc = 10**9, lambda t: 1
+        ended, _ = self.run_suite()
+        self.assertIsInstance(ended, RuntimeError)
+        self.assertEqual(self.cloud.pods, {})
+        hours = (self.cloud.now - self.launched_at) / 3600
+        self.assertLess(hours * 3.0, 25 + 1)
+
+    def test_pod_waits_for_the_launcher_and_then_terminates_itself(self) -> None:
+        self.run_suite()
+        for name, body in (("done", "exit 7"), ("time limit fires during the wait", "touch $BOX/term_me; exit 7")):
+            with self.subTest(name):
+                self.boxes += 1
+                pod = FakePod(self.tmp / f"box{self.boxes}", self.script)
+                pod.stub(
+                    "sleep",
+                    'echo $(( $(cat "$BOX/clock") + $1 )) > "$BOX/clock"\n'
+                    'if [ -f "$BOX/term_me" ]; then rm "$BOX/term_me"; kill -TERM $PPID; fi',
+                )
+                pod.run_job(body)
+                self.assertEqual(pod.read("results_zero_train/suite.rc"), "7", pod.output)
+                self.assertEqual(pod.events, ["terminate pod1"], pod.output)
+                self.assertGreaterEqual(pod.elapsed, 45 * 60)
+                self.assertLess(pod.elapsed, 60 * 60)
+
+
 if __name__ == "__main__":
     unittest.main()
