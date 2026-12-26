@@ -59,28 +59,44 @@ def _failure_text(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+def _curl_config(**options: str) -> str:
+    """Options for `curl --config -`: on the command line, every local user could read them in `ps`."""
+    quoted = {k: v.replace("\\", "\\\\").replace('"', '\\"') for k, v in options.items()}
+    return "".join(f'{k} = "{v}"\n' for k, v in quoted.items())
+
+
+def _redact(text: str, api_key: str, variables: dict | None) -> str:
+    """Remove the API key and the values of a pod's environment, which a refusal can quote."""
+    env = ((variables or {}).get("input") or {}).get("env") or []
+    for secret in [api_key, *(item["value"] for item in env)]:
+        if len(secret) >= 8:  # shorter ones are switches like "1"
+            text = text.replace(secret, "[hidden]")
+    return text
+
+
 def gql(api_key: str, query: str, variables: dict | None = None, *, attempts: int = 5) -> dict:
     """Send one GraphQL request. Use attempts=1 for a request that must not be sent twice."""
     payload = {"query": query}
     if variables is not None:
         payload["variables"] = variables
+    config = _curl_config(url=f"https://api.runpod.io/graphql?api_key={api_key}", data=json.dumps(payload))
     last_err = ""
     for attempt in range(attempts):
         try:
             out = subprocess.check_output(
                 [
                     "curl", "-4", "-sS", "-X", "POST",
-                    f"https://api.runpod.io/graphql?api_key={api_key}",
                     "-H", "Content-Type: application/json",
                     "-A", "loopedqwen-v3-smoke",
-                    "-d", json.dumps(payload),
+                    "--config", "-",
                 ],
+                input=config,
                 text=True,
                 timeout=30,
             )
             data = json.loads(out)
             if "errors" in data:
-                raise RuntimeError(f"RunPod GraphQL error: {data['errors']}")
+                raise RuntimeError(_redact(f"RunPod GraphQL error: {data['errors']}", api_key, variables))
             return data["data"]
         except RuntimeError:
             raise

@@ -7,15 +7,18 @@ and the clock, and refuses any other command. The launchers run through their ow
 from __future__ import annotations
 
 import contextlib
+import http.server
 import importlib
 import io
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -31,6 +34,8 @@ REAL_RUN = subprocess.run  # the launchers see FakeCloud instead
 
 API_KEY = "rpa_FAKEKEYFAKEKEYFAKEKEYFAKEKEY"
 HF_TOKEN = "hf_FAKETOKEN"
+GH_TOKEN = "gh_FAKETOKEN"
+SECRETS = (API_KEY, HF_TOKEN, GH_TOKEN)
 
 
 class FakeCloud:
@@ -55,15 +60,20 @@ class FakeCloud:
 
     # -- RunPod GraphQL --------------------------------------------------------
     def _curl(self, argv: list[str], timeout: float) -> str:
+        assert not any(s in " ".join(argv) for s in SECRETS), "`ps` shows the arguments of a command to everybody"
         if self.offline:
             raise subprocess.CalledProcessError(7, argv)
-        body = json.loads(argv[argv.index("-d") + 1])
+        config = dict(re.findall(r'^(\w+) = "(.*)"$', self.curl_config, re.M))
+        assert config["url"] == f"https://api.runpod.io/graphql?api_key={API_KEY}", config["url"]
+        body = json.loads(re.sub(r"\\(.)", r"\1", config["data"]))
         query, variables = body["query"], body.get("variables") or {}
         if "podFindAndDeployOnDemand" in query:
             pod_id = f"pod{len(self.created) + 1}"
             fault = self.create_faults.pop(0) if self.create_faults else ""
             if fault == "refused":
                 return json.dumps({"errors": [{"message": "SUPPLY_CONSTRAINT"}]})
+            if fault == "quoted":
+                return json.dumps({"errors": [{"message": f'Variable "$input" got invalid value {json.dumps(variables)}'}]})
             if fault == "unreachable":
                 raise subprocess.CalledProcessError(7, argv)
             pod = {
@@ -117,7 +127,8 @@ class FakeCloud:
     def call(self, argv, timeout=None, **_kw):
         return self._run(argv, timeout)[0]
 
-    def check_output(self, argv, timeout=None, **_kw):
+    def check_output(self, argv, timeout=None, input="", **_kw):  # noqa: A002 - the name in subprocess
+        self.curl_config = input
         rc, out = self._run(argv, timeout)
         if rc:
             raise subprocess.CalledProcessError(rc, argv)
@@ -136,7 +147,7 @@ class LauncherCase(unittest.TestCase):
         (self.tmp / ".ssh").mkdir()
         (self.tmp / ".ssh/id_ed25519.pub").write_text("ssh-ed25519 AAAA test\n")
         self.cloud = FakeCloud()
-        env = {"HOME": str(self.tmp), "RUNPOD_API_KEY": API_KEY, "HF_TOKEN": HF_TOKEN, "GITHUB_TOKEN": "gh_FAKETOKEN"}
+        env = {"HOME": str(self.tmp), "RUNPOD_API_KEY": API_KEY, "HF_TOKEN": HF_TOKEN, "GITHUB_TOKEN": GH_TOKEN}
         for patch in (
             mock.patch.dict(os.environ, env),
             mock.patch.object(subprocess, "call", self.cloud.call),
@@ -175,16 +186,51 @@ class GqlErrorTextTest(LauncherCase):
         self.assertNotIn(API_KEY, str(ctx.exception))
         self.assertNotIn(HF_TOKEN, str(ctx.exception))
 
+    def test_refusal_that_quotes_the_request_is_printed_without_the_secrets(self) -> None:
+        self.cloud.create_faults = ["quoted"]
+        with self.assertRaises(RuntimeError) as ctx:
+            _create("runpod_v3_train", gh_token=GH_TOKEN)
+        self.assertIn("got invalid value", str(ctx.exception))
+        for secret in SECRETS:
+            self.assertNotIn(secret, str(ctx.exception))
+
+    @unittest.skipUnless(shutil.which("curl"), "needs curl")
+    def test_curl_reads_url_and_body_from_its_standard_input(self) -> None:
+        got = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                got.append((self.path, self.rfile.read(int(self.headers["Content-Length"])).decode()))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"data": {}}')
+
+            def log_message(self, *_args) -> None:
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.handle_request, daemon=True).start()
+
+        def real_curl(argv, input, **_kw):  # noqa: A002 - the name in subprocess
+            here = input.replace("https://api.runpod.io", f"http://127.0.0.1:{server.server_port}")
+            env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+            return REAL_RUN(argv, input=here, env=env, capture_output=True, text=True, check=True, timeout=20).stdout
+
+        variables = {"text": 'quotes " and \\ and \n and \u00e9'}
+        with mock.patch.object(subprocess, "check_output", real_curl):
+            smoke.gql(API_KEY, "query {\n  myself { id }\n}", variables)
+        self.assertEqual(got[0][0], f"/graphql?api_key={API_KEY}")
+        self.assertEqual(json.loads(got[0][1]), {"query": "query {\n  myself { id }\n}", "variables": variables})
+
 
 def _create(module: str, **extra):
     """Call a launcher's own pod-creation function; return the pod id."""
     mod = importlib.import_module(module)
     names = ("create_pod", "create_train_pod", "create_qwen4_pod", "create_h200_pod")
     func = next(getattr(mod, n) for n in names if getattr(getattr(mod, n, None), "__module__", "") == module)
-    got = func(
-        API_KEY, gpu_type="NVIDIA H200", image="img", cloud_type="SECURE",
-        hf_token=HF_TOKEN, gh_token="", ssh_pub="ssh-ed25519 AAAA", **extra,
-    )
+    kwargs = {"hf_token": HF_TOKEN, "gh_token": "", "ssh_pub": "ssh-ed25519 AAAA", **extra}
+    got = func(API_KEY, gpu_type="NVIDIA H200", image="img", cloud_type="SECURE", **kwargs)
     return got[0] if isinstance(got, tuple) else got
 
 
