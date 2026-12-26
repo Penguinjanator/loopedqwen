@@ -78,11 +78,11 @@ def finished_or_set_aside(path: Path, wanted: Dict[str, Any], *, trust_unrecorde
     why = differences(summary.get("identity"), wanted)
     if not why or (why == [UNRECORDED] and trust_unrecorded):
         return True
-    _set_aside([path], why)
+    set_aside([path], why)
     return False
 
 
-def _set_aside(paths: List[Path], why: List[str]) -> None:
+def set_aside(paths: List[Path], why: List[str]) -> None:
     keep = paths[0].parent / "other_runs" / content_id(paths[0].read_text())
     keep.mkdir(parents=True, exist_ok=True)
     for path in paths:
@@ -102,5 +102,5 @@ def reusable_or_set_aside(out_dir: Path, name: str, wanted: Dict[str, Any], *, t
     why = summary_differences(summary, wanted)
     if not why or (why == [UNRECORDED] and trust_unrecorded):
         return True
-    _set_aside([summary, out_dir / f"{name}.jsonl"], why)
+    set_aside([summary, out_dir / f"{name}.jsonl"], why)
     return False
