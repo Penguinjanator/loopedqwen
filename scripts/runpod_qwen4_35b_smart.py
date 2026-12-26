@@ -36,7 +36,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from runpod_lifecycle import base_pod_name, create_pod_once
+from runpod_lifecycle import PodGuard, base_pod_name, create_pod_once
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -388,6 +388,7 @@ echo "================ SHARD W3 COMPLETE ================"
     port = 0
     chosen_gpu = ""
     t_start = time.time()
+    pods = PodGuard(api_key)
 
     try:
         for _round in range(20):
@@ -411,12 +412,13 @@ echo "================ SHARD W3 COMPLETE ================"
                     print(f"[q4-pod] Skipping {gpu_type} ({cloud_type}): {msg[:120]}", flush=True)
                     continue
 
+                pods.add(cand_id)
                 print(f"[q4-pod] Probing SSH + CUDA >=580 + Host RAM >=64GB + Disk IO on {cand_id} ({gpu_type}, {cloud_type})...", flush=True)
                 try:
                     cand_host, cand_port = wait_for_ssh(api_key, cand_id, timeout_s=240)
                     if not args.eval_only and cand_host.startswith(("213.181.", "216.81.")):
                         print(f"[q4-pod] Skipping throttled storage subnet {cand_host}; terminating {cand_id}...", flush=True)
-                        terminate_pod(api_key, cand_id)
+                        pods.terminate(cand_id)
                         continue
                     io_floor = 35.0 if args.eval_only else 80.0
                     mlx_check = (
@@ -452,10 +454,7 @@ echo "================ SHARD W3 COMPLETE ================"
                     break
                 except Exception as exc:
                     print(f"[q4-pod] Preflight failed on {cand_id} ({exc}); terminating...", flush=True)
-                    try:
-                        terminate_pod(api_key, cand_id)
-                    except Exception:
-                        pass
+                    pods.terminate(cand_id)
             if pod_id:
                 break
             print("[q4-pod] Waiting 30s for right-sized Hopper capacity...", flush=True)
@@ -463,6 +462,7 @@ echo "================ SHARD W3 COMPLETE ================"
 
         if not pod_id:
             raise RuntimeError("Could not boot a healthy right-sized Hopper pod for Qwen4-35B-A3B")
+        pods.tidy(pod_id)
 
         init_cmd = """set -euo pipefail
 if [ -f /etc/rp_environment ]; then set -a; source /etc/rp_environment; set +a; fi
@@ -1117,11 +1117,7 @@ echo "================ ALL QWEN4-35B STAGES COMPLETE ================"
                 print(f"[poll {(time.time()-t_start)/60:.1f}m] (SSH transient blip; pod {pod_id} RUNNING)", flush=True)
 
     finally:
-        if pod_id:
-            try:
-                terminate_pod(api_key, pod_id)
-            except Exception:
-                pass
+        pods.close()
         try:
             from huggingface_hub import snapshot_download
 
@@ -1132,6 +1128,7 @@ echo "================ ALL QWEN4-35B STAGES COMPLETE ================"
             )
         except Exception as exc:
             print(f"[q4-pod] Local download warn: {exc}", flush=True)
+    sys.exit(pods.exit_code(0))
 
 
 def ssh_run_capture(host: str, port: int, cmd: str) -> str:
