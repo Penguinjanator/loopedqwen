@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runpod_lifecycle import PodGuard, create_pod_once
+from runpod_lifecycle import JobWatch, PodGuard, create_pod_once, exit_trap
 from runpod_v3_smoke import (
     gql,
     read_gh_token,
@@ -186,6 +186,16 @@ def main() -> None:
 
         max_secs = int(args.max_hours * 3600)
         skip_1a_flag = "1" if args.skip_1a else "0"
+        end_of_job = exit_trap(
+            "train",
+            label="pod",
+            hf_repo=args.hf_repo,
+            uploads=[
+                (f"runs/v3_bugopt/{stage}", f"v3_runs/{stage}", None)
+                for stage in ("stage1a_2k", "stage1b_4k", "drafter_stage1")
+            ],
+            log_dest="v3_runs/train_pod_1b.log",
+        )
         remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
 if [ -f /etc/rp_environment ]; then set -a; source /etc/rp_environment; set +a; fi
@@ -195,39 +205,7 @@ if [ -r /proc/1/environ ]; then
   eval "$(tr '\\0' '\\n' < /proc/1/environ | grep -E '^(GITHUB_TOKEN|HF_TOKEN|RUNPOD_API_KEY|RUNPOD_POD_ID)=' | sed 's/^/export /')" || true
 fi
 
-self_terminate() {{
-  local ec=$?
-  echo "$ec" > /workspace/train.rc
-  echo "[pod] Training script exiting with code $ec. Uploading logs & self-terminating pod ${{RUNPOD_POD_ID:-unknown}}..."
-  python3 -c "
-import os, json, urllib.request
-from pathlib import Path
-try:
-    from huggingface_hub import HfApi
-    api = HfApi()
-    lp = Path('/workspace/train.log')
-    if lp.exists():
-        api.upload_file(path_or_fileobj=str(lp), path_in_repo='v3_runs/train_pod_1b.log', repo_id='{args.hf_repo}')
-except Exception as e:
-    print('log upload warn:', e)
-key = os.environ.get('RUNPOD_API_KEY', '')
-pid = os.environ.get('RUNPOD_POD_ID', '')
-if key and pid:
-    req = urllib.request.Request(
-        f'https://api.runpod.io/graphql?api_key={{key}}',
-        data=json.dumps({{'query': 'mutation(\\$id: String!) {{ podTerminate(input: {{podId: \\$id}}) }}', 'variables': {{'id': pid}}}}).encode(),
-        headers={{'Content-Type': 'application/json', 'User-Agent': 'v3-self-terminate'}},
-    )
-    try:
-        urllib.request.urlopen(req, timeout=20).read()
-        print('[pod] Self-terminated pod', pid)
-    except Exception as e:
-        print('[pod] Self-terminate error:', e)
-" || true
-}}
-trap 'exit 143' TERM INT
-trap self_terminate EXIT
-
+{end_of_job}
 nvidia-smi
 REPO_URL="https://x-access-token:${{GITHUB_TOKEN}}@github.com/jasontitus/loopedqwen.git"
 rm -rf /workspace/loopedqwen
@@ -350,13 +328,11 @@ echo "================ ALL V3 STAGE 1 + MTP COMPLETE ================"
             flush=True,
         )
 
-        deadline = t_start + max_secs + 180
-        while time.time() < deadline:
-            time.sleep(60)
+        watch = JobWatch(pods, pod_id, host, port, job="train", max_secs=max_secs)
+        for _ in watch.polls(60):
             if not pod_is_alive(api_key, pod_id):
-                print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} already self-terminated cleanly!", flush=True)
-                pods.forget(pod_id)
-                rc = 0
+                print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} no longer exists.", flush=True)
+                rc = watch.gone()
                 break
             try:
                 out = subprocess.check_output(
@@ -368,7 +344,7 @@ echo "================ ALL V3 STAGE 1 + MTP COMPLETE ================"
                         "-o", "UserKnownHostsFile=/dev/null",
                         "-o", "ConnectTimeout=15",
                         f"root@{host}",
-                        "if [ -f /workspace/train.rc ]; then echo DONE:$(cat /workspace/train.rc); fi; tail -n 5 /workspace/train.log 2>/dev/null || true",
+                        watch.command + "tail -n 5 /workspace/train.log 2>/dev/null || true",
                     ],
                     text=True,
                     timeout=30,
@@ -378,11 +354,8 @@ echo "================ ALL V3 STAGE 1 + MTP COMPLETE ================"
                 continue
 
             lines = [ln for ln in out.splitlines() if ln.strip()]
-            done_rc = None
-            for ln in lines:
-                if ln.startswith("DONE:"):
-                    done_rc = int(ln.split(":", 1)[1].strip())
-            tail = " | ".join(ln for ln in lines if not ln.startswith("DONE:"))[-260:]
+            done_rc = watch.read(out)
+            tail = " | ".join(ln for ln in lines if not ln.startswith(("DONE:", "UPLOAD_FAILED:")))[-260:]
             print(f"[poll {(time.time()-t_start)/60:.1f}m] {tail}", flush=True)
             if done_rc is not None:
                 rc = done_rc

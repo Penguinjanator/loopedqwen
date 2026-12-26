@@ -791,5 +791,14 @@ class V4Stage4EndOfJobTest(EndOfJobChecks, RemoteJobCase):
     log = "v4_open_channel/v4_pipeline_s1.log"
 
 
+class TrainEndOfJobTest(EndOfJobChecks, RemoteJobCase):
+    module = "runpod_v3_train"
+    results = {
+        "runs/v3_bugopt/stage1b_4k/ckpt_600.safetensors": "v3_runs/stage1b_4k/ckpt_600.safetensors",
+        "runs/v3_bugopt/drafter_stage1/m.safetensors": "v3_runs/drafter_stage1/m.safetensors",
+    }
+    log = "v3_runs/train_pod_1b.log"
+
+
 if __name__ == "__main__":
     unittest.main()
