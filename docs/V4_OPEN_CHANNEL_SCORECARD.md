@@ -10,6 +10,8 @@ To answer this without confounding variables, we:
 3. Trained a **Matched Standalone `T=1` LoRA** (`matched_t1_lora`) on the exact same curated dataset, LoRA rank (`16`), Coda LoRA budget (`12` layers), learning rate (`2e-5`), steps (`210`), and `T=1` KL anchor (`0.20`).
 4. Evaluated **`Stock T=1`**, **`Matched T=1 LoRA`**, **`v3.1` (`1-Pass` vs. `Looped`)**, and **`v4` (`1-Pass` vs. `Looped T=2`, `T=2+LoopCD`, `T=3+LoopCD`)** on a zero-restart hot-swap `vLLM 0.34.0` BF16 harness (`enable_prefix_caching=False`, identical `seed = 42 + i`, `max_tokens = 28,672` on `<think>` suites) across 7 agentic, bug-repair, competitive coding, and olympiad math benchmarks.
 
+> **Correction (2026-12-26), results unchanged:** the `Matched T=1 LoRA` arm is weaker than step 3 says. The trainer published with these results gave the core-layer LoRAs (`L24..L39`) a zero gradient in every `--train-control-t1` run (a gradient checkpointing bug in `forward_control_t1`), so only the Coda LoRA learned. The trainer is fixed, but `matched_t1_lora` has not been retrained: read its row and every difference against it (`+2.11 pp`, `+0.8`) as a comparison with a Coda-only LoRA. The comparisons of one adapter with the loop ON and OFF (`+3.48 pp` on `v4`) do not use this arm.
+
 ---
 
 ## 1. Gate Forensics: Why `v3.1` Kept Its State Channel Narrow (`1.54%`)
@@ -73,7 +75,7 @@ All arms below were evaluated in BF16 on `vLLM 0.34.0` with `enable_prefix_cachi
 
 1. **Opening the channel (`v4`) decisively refutes the "just a `T=1` LoRA" hypothesis:**
    - Holding the **exact `v4` weights fixed**, turning the recurrent channel ON (`v4_t2_cd020`, `80L`) vs. OFF (`v4_t1_lora`, `64L`) improves **Macro Average by `+3.48 pp` (`81.84% -> 85.32%`)**: **`+10.00 pp` on `LiveCodeBench v6`** (`56.67% -> 66.67%`), **`+10.00 pp` on `AIME 2025`** (`66.67% -> 76.67%`), **`+3.33 pp` on `AIME 2024`** (`80.00% -> 83.33%`, and **`86.67%` at `T=3+CD`**), and **`+1.83 pp` on `HumanEvalFix`** (`96.34% -> 98.17%` at `T=2`).
-   - Against **`Matched Standalone T=1 LoRA`** (trained specifically for `T=1` on the exact same curated data, rank, steps, and KL weight), **`v4_t2_cd020` wins by `+2.11 pp` Macro Average** (`+6.67 pp` on `LiveCodeBench v6`, `+6.66 pp` on `AIME 2024`, `+1.22 pp` on `HumanEvalFix`, `+0.83 pp` on `BFCL`) while generating **`10%–44%` fewer `<think>` tokens**.
+   - Against **`Matched Standalone T=1 LoRA`** (trained specifically for `T=1` on the exact same curated data, rank, steps, and KL weight; only its Coda LoRA learned, see the correction at the top), **`v4_t2_cd020` wins by `+2.11 pp` Macro Average** (`+6.67 pp` on `LiveCodeBench v6`, `+6.66 pp` on `AIME 2024`, `+1.22 pp` on `HumanEvalFix`, `+0.83 pp` on `BFCL`) while generating **`10%–44%` fewer `<think>` tokens**.
    - Against **unmodified `Stock Qwen3.8-27B` (`stock_t1`)**, **`v4_t2_cd020` wins by `+2.57 pp` Macro Average** (`+6.67 pp` across `LiveCodeBench v6`, `AIME 2024`, and `AIME 2025`) while cutting `<think>` tokens by **`11%–32%`**.
 2. **`v4` eliminates `v3.1`'s `HumanEvalFix` bug-repair gap (`98.17%` vs. `95.7%`):**
    - `v3.1`'s aggressive stop-guard shortened `HumanEvalFix` traces to `~308–410` tokens (`95.12%` at `1-Pass`, recovering to `97.56%` at `T=3+CD` under `28k`), whereas `v4_t2` matches Stock's `98.17%` (`161/164`) ceiling in `1,574` tokens (`-20%` vs Stock; `97.56%` in `1,338` tokens at `T=2+CD`).

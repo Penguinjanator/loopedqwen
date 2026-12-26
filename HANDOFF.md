@@ -162,6 +162,8 @@ The v2 codebase (`version: 2` adapter schema) upgrades `LoopedQwen38` specifical
      --thinking --effort medium --mtp \
      --mtp-weights runs/v2_coder/drafter/model-mtp.safetensors
    ```
+   The server closes the thinking earlier than `--think-cap` if that is needed to leave a quarter of `max_tokens` (`--max-tokens`, default 4096, or the request's own limit) for the answer. A cap of 12000 is reached only from `max_tokens` 16000 on.
+
    For external `DFlash2` block-diffusion runners (`z-lab/Qwen3.8-27B-DFlash2` / `dflash-mlx`), wrap the loaded `LoopedQwen38` in `speculative.DFlashTargetAdapter(model, target_layer_ids=(5, 19, 33, 47, 61))` and run `speculative.dflash_speculative_generate(...)` for lossless block-parallel verification with $O(1)$ `ArraysCache` + `KVCache` rollback.
 
 6. **Archive local checkpoints or circle back to the v1 Gate 4 winning adapter (`gate4-cotret-300`)**:
