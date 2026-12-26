@@ -48,6 +48,16 @@ from runpod_v3_smoke import (
 )
 from runpod_v4_open_channel import find_runpod_api_key, pod_is_running
 
+# Published with the checkpoint, after a complete SFT and export only. A pod that waits for a
+# checkpoint takes the one that this file names.
+MARK_SFT_FINISHED = """python3 -c "
+import hashlib, json, time
+from pathlib import Path
+ckpt = Path('$Q4_SFT_BEST')
+sha256 = hashlib.sha256(ckpt.read_bytes()).hexdigest()
+ckpt.with_name('sft_finished.json').write_text(json.dumps({'finished': time.time(), 'stem': ckpt.stem, 'sha256': sha256}))
+"
+"""
 UPGRADE_SECS = 6 * 3600  # time limit of the job that --upgrade-live-pod starts
 
 
@@ -120,7 +130,7 @@ def main() -> None:
     ap.add_argument("--max-hours", type=float, default=8.5, help="Hard time limit of the job on the pod. " + LIMIT_NOTE)
     ap.add_argument("--skip-distill", action="store_true")
     ap.add_argument("--eval-only", action="store_true")
-    ap.add_argument("--wait-for-hf-ckpt", action="store_true", help="Run stock_t1 immediately (if requested), then poll HF for stage2_sft checkpoint before remaining arms")
+    ap.add_argument("--wait-for-hf-ckpt", action="store_true", help="Run stock_t1 immediately (if requested), then wait for the stage2_sft checkpoint of an SFT that finishes after this launch. Leave it out to score the checkpoint that is on HF already")
     ap.add_argument("--upgrade-live-pod", default="", help="host:port of live training pod to hot-upgrade with fla-core + 240-step SFT + w3 shard")
     ap.add_argument("--patch-eval-only", default="", help="host:port of live training pod: update vLLM plugin & eval harness in-place WITHOUT touching running SFT")
     ap.add_argument("--sync-local-only", action="store_true", help="Pull latest stage2_sft, hibana_sidecars, & incremental eval_6arm summaries from HF to local-out and exit")
@@ -326,7 +336,7 @@ for TP in 2 3; do
   python3 /workspace/loopedqwen-next/scripts/check_loop_sidecar.py "runs/qwen4_35b_v41/hibana_sidecars/qwen4_35b_t${{TP}}"
 done
 
-sync_hf_dir "runs/qwen4_35b_v41/stage2_sft" "{args.hf_out_prefix}/runs/stage2_sft"
+{MARK_SFT_FINISHED}sync_hf_dir "runs/qwen4_35b_v41/stage2_sft" "{args.hf_out_prefix}/runs/stage2_sft"
 sync_hf_dir "runs/qwen4_35b_v41/hibana_sidecars" "{args.hf_out_prefix}/runs/hibana_sidecars"
 rm -rf /workspace/anchors_qwen4_b12 /workspace/qwen4_35b_rows.jsonl
 
@@ -798,15 +808,27 @@ if [ -n "{post_ckpt_arms}" ]; then
   echo "=== Waiting for completed Qwen4-35B stage2_sft checkpoint on {args.hf_staging_repo}/{args.hf_out_prefix} ==="
   mkdir -p runs/qwen4_35b_v41/stage2_sft
   python3 -u -c "
-import shutil, time
+import hashlib, json, shutil, time
+from pathlib import Path
 from huggingface_hub import hf_hub_download
+def fetch(name):
+    return hf_hub_download(repo_id='{args.hf_staging_repo}', filename='{args.hf_out_prefix}/runs/stage2_sft/' + name)
 t0 = time.time()
 while True:
     found = False
-    for stem in ('ckpt_best_alesha_v3', 'ckpt_final_alesha_v3'):
+    stems, sha256 = ('ckpt_best_alesha_v3', 'ckpt_final_alesha_v3'), None
+    if {bool(args.wait_for_hf_ckpt)}:  # only the checkpoint of an SFT that ends after this pod was ordered
+        try:
+            mark = json.loads(Path(fetch('sft_finished.json')).read_text())
+            stems, sha256 = ((mark['stem'],), mark['sha256']) if mark['finished'] > {t_start} else ((), None)
+        except Exception:
+            stems = ()
+    for stem in stems:
         try:
             for ext in ('.safetensors', '.json'):
-                p = hf_hub_download(repo_id='{args.hf_staging_repo}', filename=f'{args.hf_out_prefix}/runs/stage2_sft/{{stem}}{{ext}}')
+                p = fetch(stem + ext)
+                if sha256 and ext == '.safetensors' and hashlib.sha256(Path(p).read_bytes()).hexdigest() != sha256:
+                    raise ValueError('not the checkpoint of this SFT')
                 shutil.copy2(p, f'runs/qwen4_35b_v41/stage2_sft/{{stem}}{{ext}}')
             print(f'[wait-ckpt] Downloaded {{stem}} after {{(time.time()-t0)/60:.1f}}m!')
             found = True
@@ -816,7 +838,7 @@ while True:
     if found:
         break
     if time.time() - t0 > 9000:
-        raise TimeoutError('Timed out waiting 2.5h for stage2_sft checkpoint on HF')
+        raise TimeoutError('Timed out waiting 2.5h for stage2_sft checkpoint on HF; one from before this launch is only taken without --wait-for-hf-ckpt')
     print(f'[wait-ckpt] Polling HF for stage2_sft ({{(time.time()-t0)/60:.1f}}m)...')
     time.sleep(20)
 "
@@ -880,7 +902,7 @@ for TP in 2 3; do
   python3 /workspace/loopedqwen-next/scripts/check_loop_sidecar.py "runs/qwen4_35b_v41/sushi_sidecars/qwen4_35b_t${{TP}}"
 done
 
-sync_hf_dir "runs/qwen4_35b_v41/stage2_sft" "{args.hf_out_prefix}/runs/stage2_sft"
+{MARK_SFT_FINISHED}sync_hf_dir "runs/qwen4_35b_v41/stage2_sft" "{args.hf_out_prefix}/runs/stage2_sft"
 sync_hf_dir "runs/qwen4_35b_v41/hibana_sidecars" "{args.hf_out_prefix}/runs/hibana_sidecars"
 sync_hf_dir "runs/qwen4_35b_v41/sushi_sidecars" "{args.hf_out_prefix}/runs/sushi_sidecars"
 rm -rf /workspace/anchors_qwen4_b12 /workspace/qwen4_35b_rows.jsonl

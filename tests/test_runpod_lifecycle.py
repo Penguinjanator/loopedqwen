@@ -7,6 +7,7 @@ and the clock, and refuses any other command. The launchers run through their ow
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import http.server
 import importlib
 import io
@@ -567,8 +568,19 @@ class ZeroTrainOrphanTest(ZeroTrainCase):
 FAKE_HUB = """
 import fnmatch
 import os
+import time
 from pathlib import Path
 BOX = Path(os.environ["BOX"])
+
+def hf_hub_download(*, repo_id, filename):
+    path = BOX / "hub" / filename
+    if not path.exists():
+        raise OSError("404 " + filename)
+    return str(path)
+
+if (BOX / "hub").exists():  # a script that polls this fake finds nothing new: let it give up at once
+    _start, _slept = time.time(), []
+    time.time, time.sleep = lambda: _start + sum(_slept), _slept.append
 
 def _log(line):
     rc = any(BOX.glob("ws/*.rc"))
@@ -1167,6 +1179,63 @@ class Qwen4EvalOnlyEndOfJobTest(EvalOnlyChecks, RemoteJobCase):
         "runs/qwen4_35b_v41/eval_6arm/a.jsonl": "qwen4_35b_v41/runs/eval_6arm/a.jsonl",
     }
     log = "qwen4_35b_v41/qwen4_pipeline.log"
+
+
+class Qwen4WaitForCheckpointTest(RemoteJobCase):
+    """`--eval-only --wait-for-hf-ckpt` scores the training that runs beside it, not an earlier one."""
+
+    module = "runpod_qwen4_35b_smart"
+    argv = ("--eval-only", "--wait-for-hf-ckpt")
+    folder = "runs/qwen4_35b_v41/stage2_sft"
+
+    def publish(self, pod: FakePod, ckpt: str, finished: float | None, *, mark_of: str = "") -> None:
+        """Puts a checkpoint on the fake Hugging Face, with the marker that the training script writes."""
+        hub = pod.box / "hub/qwen4_35b_v41/runs/stage2_sft"
+        hub.mkdir(parents=True, exist_ok=True)
+        (hub / "ckpt_best_alesha_v3.safetensors").write_text(ckpt)
+        (hub / "ckpt_best_alesha_v3.json").write_text("{}")
+        if finished:
+            mark = {"finished": finished, "stem": "ckpt_best_alesha_v3",
+                    "sha256": hashlib.sha256((mark_of or ckpt).encode()).hexdigest()}
+            (hub / "sft_finished.json").write_text(json.dumps(mark))
+
+    def wait(self, pod: FakePod) -> str | None:
+        start = self.script.index('  echo "=== Waiting for completed')
+        done = pod.bash("cd /workspace/loopedqwen\n" + self.script[start:self.script.index("  if [ -f ", start)])
+        self.output = done.stdout + done.stderr
+        return pod.read(f"loopedqwen/{self.folder}/ckpt_best_alesha_v3.safetensors")
+
+    def test_checkpoint_of_an_earlier_run_is_not_taken(self) -> None:
+        pod = self.pod()
+        for finished in (None, 999_000):  # a run without the marker, and one that ended before the launch
+            self.publish(pod, "old", finished)
+            self.assertIsNone(self.wait(pod))
+            self.assertIn("TimeoutError", self.output)
+        self.publish(pod, "half", 1_000_500, mark_of="new")  # overwritten by somebody else since
+        self.assertIsNone(self.wait(pod))
+        self.publish(pod, "new", 1_000_500)
+        self.assertEqual(self.wait(pod), "new", self.output)
+
+    def test_without_waiting_the_checkpoint_that_is_there_is_taken(self) -> None:
+        self.argv = ("--eval-only",)
+        pod = self.pod()
+        self.publish(pod, "old", None)
+        self.assertEqual(self.wait(pod), "old", self.output)
+
+    def test_training_marks_the_checkpoint_that_it_publishes(self) -> None:
+        self.argv = ()
+        pod = self.pod()
+        mark = importlib.import_module(self.module).MARK_SFT_FINISHED
+        for argv in ((), ("--upgrade-live-pod", "192.0.2.1:2222")):
+            self.argv = argv
+            self.run_launcher(lambda _cloud, _t: "DONE:0")
+            self.assertIn(mark + f'sync_hf_dir "{self.folder}"', self.script)
+        ckpt = f"{self.folder}/ckpt_best_alesha_v3.safetensors"
+        done = pod.bash(f"cd /workspace/loopedqwen; mkdir -p {self.folder}; printf new > {ckpt}\nQ4_SFT_BEST={ckpt}\n{mark}")
+        got = json.loads(pod.read(f"loopedqwen/{self.folder}/sft_finished.json") or "{}")
+        self.assertEqual(got.get("stem"), "ckpt_best_alesha_v3", done.stderr)
+        self.assertEqual(got["sha256"], hashlib.sha256(b"new").hexdigest())
+        self.assertGreater(got["finished"], 1_700_000_000)
 
 
 class ZeroTrainFinalSyncTest(ZeroTrainCase, RemoteJobCase):
