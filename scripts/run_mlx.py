@@ -145,7 +145,7 @@ def main() -> None:
     use_mtp = not args.no_mtp and args.passes > 1
     if use_mtp:
         mtp_file = hf_hub_download(repo_id=args.adapter_repo, filename="model-mtp.safetensors")
-        attach_mtp(model, model_dir=None, mtp_weights=mtp_file, freeze_pretrained=True)
+        attach_mtp(model, model_dir=None, mtp_weights_path=mtp_file, freeze_pretrained=True)
         model.eval()
 
     messages = [{"role": "user", "content": args.prompt}]
