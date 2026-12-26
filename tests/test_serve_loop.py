@@ -1,0 +1,136 @@
+"""`scripts/serve_loop.py --enable-mtp` over real HTTP with a tiny random model.
+
+`main()` builds the server; only `mlx_lm.load` and the endless serve call are
+replaced. The tokenizer is made here, so nothing is downloaded.
+"""
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import mlx.core as mx
+import pytest
+from mlx_lm.tokenizer_utils import TokenizerWrapper
+from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+from looped_qwen38 import LoopedQwen38
+from scripts import serve_loop
+from speculative import attach_mtp
+from test_loop_invariants import perturb
+from test_v2_coding_and_speculative import make_loop_cfg, make_mini_qwen38
+from train_drafter import _warmstart_mtp_from_last_fa_layer, export_merged_mtp_safetensors
+
+EOS = 511
+THINKING, PLAIN = "qwen38-t3-xhigh", "qwen38-t3-off"
+
+
+def _tokenizer() -> TokenizerWrapper:
+    """Token i is the word "t<i>", but for the think tags and the end-of-turn token."""
+    vocab = {f"t{i}": i for i in range(512)}
+    for i, name in ((508, "<think>"), (509, "</think>"), (EOS, "<|im_end|>")):
+        vocab[name] = vocab.pop(f"t{i}")
+    raw = Tokenizer(models.WordLevel(vocab, unk_token="t0"))
+    raw.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    raw.add_special_tokens([AddedToken("<|im_end|>", special=True)])
+    raw.add_tokens([AddedToken("<think>"), AddedToken("</think>")])
+    hf = PreTrainedTokenizerFast(tokenizer_object=raw, eos_token="<|im_end|>")
+    hf.chat_template = (
+        "{% for m in messages %}{{ m.content }} {% endfor %}"
+        "{% if enable_thinking %}<think>{% endif %}"
+    )
+    return TokenizerWrapper(hf)
+
+
+class Server:
+    def __init__(self, generator, handler_class):
+        self.generator = generator
+        self.provider = generator.model_provider
+        self.httpd = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            lambda *a, **kw: handler_class(generator, *a, system_fingerprint="test", **kw),
+        )
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def post(self, path: str = "/v1/chat/completions", **body) -> tuple[int, dict]:
+        if path.endswith("chat/completions"):
+            body.setdefault("messages", [{"role": "user", "content": "t12 t24 t36 t48"}])
+        body.setdefault("model", PLAIN)
+        body.setdefault("max_tokens", 12)
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.httpd.server_port}{path}", json.dumps(body).encode()
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def close(self):
+        if self.generator._stop:
+            return
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.generator.stop_and_join()
+
+
+@pytest.fixture(scope="module")
+def pack(tmp_path_factory) -> Path:
+    d = tmp_path_factory.mktemp("pack")
+    model = LoopedQwen38(make_mini_qwen38(quantize_8bit=False, seed=21), make_loop_cfg(num_passes=3))
+    perturb(model, scale=1e-2, seed=8)
+    model.save_adapters(str(d / "ckpt.safetensors"))
+    mtp = attach_mtp(model, freeze_pretrained=False)
+    _warmstart_mtp_from_last_fa_layer(mtp, model)
+    export_merged_mtp_safetensors(mtp, d / "model-mtp.safetensors")
+    (d / "config.json").write_text(json.dumps({"max_position_embeddings": 4096}))
+    return d
+
+
+@pytest.fixture
+def serve(pack, monkeypatch):
+    servers = []
+
+    def _serve(*extra: str) -> Server:
+        monkeypatch.setattr(
+            serve_loop, "load",
+            lambda path: (make_mini_qwen38(quantize_8bit=False, seed=21), _tokenizer()),
+        )
+        monkeypatch.setattr(
+            serve_loop, "_run_http_server",
+            lambda host, port, generator, handler_class: servers.append(Server(generator, handler_class)),
+        )
+        monkeypatch.setattr(
+            sys, "argv",
+            ["serve_loop.py", "--model", str(pack), "--checkpoint", str(pack / "ckpt.safetensors"),
+             "--depth", "3", "--enable-mtp", *extra],
+        )
+        serve_loop.main()
+        return servers[-1]
+
+    yield _serve
+    for s in servers:
+        s.close()
+
+
+def test_normal_path_works_with_the_installed_mlx_lm(serve):
+    # Requests with tools never use MTP; they go through mlx_lm.server's own code.
+    s = serve()
+    tools = [{"type": "function", "function": {"name": "x"}}]
+    status, body = s.post(tools=tools)
+    assert status == 200
+    assert body["usage"]["completion_tokens"] == 12
+    assert body["choices"][0]["message"]["content"].startswith("t")
+    s.close()
+    assert s.generator.generation_available() is False
+    assert s.generator._generation_failed is False  # no exception while stopping

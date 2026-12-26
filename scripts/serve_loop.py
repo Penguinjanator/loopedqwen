@@ -123,6 +123,10 @@ class FixedModel:
             raise ValueError("the model's checkpoint and decoding configuration are fixed")
         return self.model, self.tokenizer
 
+    def reset(self):
+        """mlx-lm 0.32 calls this on the generation thread when the server stops."""
+        self.model = None
+
 
 class FixedResponseGenerator(ResponseGenerator):
     def _tokenize(self, tokenizer, request, args):
@@ -355,6 +359,10 @@ def main():
     args.min_p = 0.0
     args.prefill_step_size = 512
     args.prompt_cache_bytes = 8_000_000_000
+    # Read by mlx-lm 0.32 for every request; None keeps the KV cache in full precision.
+    args.kv_bits = None
+    args.kv_group_size = 64
+    args.quantized_kv_start = 0
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     try:
         mx.set_memory_limit(85_000_000_000)
