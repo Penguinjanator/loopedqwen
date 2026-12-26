@@ -909,6 +909,12 @@ class EvalEndOfJobTest(EndOfJobChecks, RemoteJobCase):
         ended, _ = self.run_launcher(state)
         self.assertEqual((ended, len(looks)), (0, 40))
 
+    def test_pod_that_another_launcher_has_attached_to_is_left_to_it(self) -> None:
+        ended, out = self.run_launcher(lambda _cloud, _t: "TAKEN_OVER:1\nDONE:0")
+        self.assertNotEqual(ended, 0)
+        self.assertEqual(list(self.cloud.pods), ["pod1"])
+        self.assertIn("Another launcher has attached to pod pod1", out)
+
     def test_pod_that_cannot_be_reached_is_terminated_at_last(self) -> None:
         def unreachable(_cloud, _t):
             raise subprocess.TimeoutExpired("ssh", 30)
@@ -954,7 +960,7 @@ class AttachTest(RemoteJobCase):
 
     def test_earlier_run_is_stopped_without_its_exit_trap(self) -> None:
         pod = self.pod()
-        old = pod.ws / "run_eval.sh"
+        old = pod.ws / "run_eval_r0123abcd.sh"
         old.write_text(pod.local(OLD_RUN))
         env = {**os.environ, "BOX": str(pod.box), "PATH": f"{pod.box}/bin:/usr/bin:/bin"}
         self.addCleanup(self.stop_runs, pod)
@@ -976,6 +982,9 @@ class AttachTest(RemoteJobCase):
             ["old eval stopped cleanly", f"upload {EvalEndOfJobTest.log} rc_written=False", "terminate pod1"],
         )
         self.assertIsNotNone(proc.wait(timeout=5))
+        old_poll = self.poll_cmd.replace(self.job, "eval_r0123abcd")
+        self.assertIn("TAKEN_OVER:1", pod.bash(old_poll).stdout)
+        self.assertNotIn("TAKEN_OVER", pod.bash(self.poll_cmd).stdout)
 
     def stop_runs(self, pod: FakePod) -> None:
         """Kill what is left of the detached run before its folder disappears."""

@@ -110,6 +110,7 @@ class PodGuard:
         self.pods: list[str] = []
         self.held: dict[str, str] = {}  # pods that are left alone on purpose, and why
         self.running: dict[str, str] = {}  # pods with a job, and what it does without this launcher
+        self.handed_over: set[str] = set()  # pods that another launcher looks after now
         self._stopped_by = ""
         self._warned = False
         self._handlers: dict[int, object] = {}
@@ -145,6 +146,12 @@ class PodGuard:
         if pod_id in self.pods:
             self.pods.remove(pod_id)
 
+    def hand_over(self, pod_id: str) -> None:
+        """Never touch this pod again: another launcher has attached to it."""
+        self.release(pod_id)
+        self.forget(pod_id)
+        self.handed_over.add(pod_id)
+
     def hold(self, pod_id: str, why: str) -> None:
         """Leave a pod that terminates itself later alone, also in close(), and say why."""
         print(why, flush=True)
@@ -168,7 +175,7 @@ class PodGuard:
     def _add_strays(self) -> None:
         """Pick up pods of this run whose id never reached the launcher."""
         for pod in list_pods(self.api_key):
-            if f"-{RUN_TAG}-" in (pod.get("name") or ""):
+            if f"-{RUN_TAG}-" in (pod.get("name") or "") and pod["id"] not in self.handed_over:
                 self.add(pod["id"])
                 _unconfirmed.discard(pod["name"])
 
@@ -248,6 +255,7 @@ SLACK_SECS = 900  # includes the time the pod gives a job that ignores its time 
 
 RC_NOT_SAVED = 4  # the job ended well, but its results could not be uploaded
 RC_UNKNOWN = 3  # the pod was gone before its exit code could be read
+RC_TAKEN_OVER = 6  # another launcher has attached to the pod and stopped this job
 
 _TERMINATE = r"""
 lq_terminate() {
@@ -502,6 +510,7 @@ class JobWatch:
         """Remote shell command that prints the state for read()."""
         base = f"/workspace/{self.job}"
         return (
+            f"if [ -f {base}.taken_over ]; then echo TAKEN_OVER:1; fi; "
             f"if [ -f {base}.rc ]; then echo DONE:$(cat {base}.rc); fi; "
             f"if [ -f {base}.upload_failed ]; then "
             f"echo UPLOAD_FAILED:$(( $(cat {base}.upload_failed) - $(date +%s) )); fi; "
@@ -509,7 +518,15 @@ class JobWatch:
 
     def read(self, out: str) -> int | None:
         """The job's exit code once the pod may be terminated, else None."""
-        state = dict(re.findall(r"^(DONE|UPLOAD_FAILED):(-?\d+)\s*$", out, re.M))
+        state = dict(re.findall(r"^(DONE|UPLOAD_FAILED|TAKEN_OVER):(-?\d+)\s*$", out, re.M))
+        if "TAKEN_OVER" in state:
+            print(
+                f"[WARNING] Another launcher has attached to pod {self.pod_id} and stopped {self.job}. "
+                "The pod is left to it.",
+                flush=True,
+            )
+            self.pods.hand_over(self.pod_id)
+            return RC_TAKEN_OVER
         rc = int(state["DONE"]) if "DONE" in state else None
         if self.late_since is not None:
             self.late_looks += 1

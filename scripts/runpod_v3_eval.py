@@ -52,12 +52,15 @@ def scp_from(host: str, port: int, src: str, dst: str) -> int:
 
 # Runs at the start of a new eval on an attached pod, once its own exit trap is set. The earlier
 # run is killed with SIGKILL, or its exit trap would terminate the pod; only the eval itself gets
-# SIGTERM and 20 s, so that the JSONL it writes stays whole.
+# SIGTERM and 20 s, so that the JSONL it writes stays whole. The .taken_over file tells the launcher of
+# the earlier run, if it still watches, not to terminate the pod.
 STOP_EARLIER_RUN = r"""
 mine=$(ps -o pgid= -p $$ | tr -d ' ')
 for old in $(pgrep -f '^(timeout .* )?bash /workspace/run_eval' || true); do
   group=$(ps -o pgid= -p "$old" | tr -d ' ' || true)
   if [ -z "$group" ] || [ "$group" = "$mine" ]; then continue; fi
+  old_job=$(ps -o args= -p "$old" | sed -n 's|.*/run_\(eval[a-z0-9_]*\)[.]sh.*|\1|p' || true)
+  [ -z "$old_job" ] || touch "/workspace/$old_job.taken_over"
   for p in $(pgrep -g "$group" || true); do
     case "$(ps -o args= -p "$p" || true)" in
       *eval_public_coding.py*) kill -TERM "$p" 2>/dev/null || true ;;
@@ -281,7 +284,7 @@ echo "================ ALL EVALS COMPLETE ================"
                 continue
             lines = [ln for ln in out.splitlines() if ln.strip()]
             done_rc = watch.read(out)
-            tail = " | ".join(ln for ln in lines if not ln.startswith(("DONE:", "UPLOAD_FAILED:")))[-280:]
+            tail = " | ".join(ln for ln in lines if not ln.startswith(("DONE:", "UPLOAD_FAILED:", "TAKEN_OVER:")))[-280:]
             print(f"[eval-poll {(time.time()-t0)/60:.1f}m] {tail}", flush=True)
             if done_rc is not None:
                 rc = done_rc
