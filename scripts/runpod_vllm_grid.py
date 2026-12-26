@@ -19,10 +19,10 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runpod_lifecycle import PodGuard
+from runpod_lifecycle import JobWatch, PodGuard, exit_trap
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -188,6 +188,14 @@ mkdir -p /workspace/loopedqwen/data/public_benchmarks /workspace/loopedqwen/runs
 
     max_secs = max_mins * 60
     skip_flag = "--skip-standalone-smoke" if skip_standalone_smoke else ""
+    end_of_job = exit_trap(
+        "vllm_grid",
+        label=label,
+        hf_repo=hf_repo,
+        uploads=[("runs/v3_bugopt/vllm_eval_stage1a_600", "v3_runs/vllm_eval_stage1a_600", "*")],
+        log_dest=f"v3_runs/vllm_eval_stage1a_600/vllm_grid_{label}.log",
+        python="/opt/vllm/bin/python",
+    )
     remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
 if [ -f /etc/rp_environment ]; then set -a; source /etc/rp_environment; set +a; fi
@@ -199,44 +207,7 @@ if [ -r /proc/1/environ ]; then
   eval "$(tr '\\0' '\\n' < /proc/1/environ | grep -E '^(GITHUB_TOKEN|HF_TOKEN|RUNPOD_API_KEY|RUNPOD_POD_ID)=' | sed 's/^/export /')" || true
 fi
 
-self_terminate() {{
-  local ec=$?
-  echo "$ec" > /workspace/vllm_grid.rc
-  echo "[{label}] Exiting ($ec). Uploading results to HF & self-terminating pod ${{RUNPOD_POD_ID:-unknown}}..."
-  /opt/vllm/bin/python -c "
-import os, json, urllib.request
-from pathlib import Path
-try:
-    from huggingface_hub import HfApi
-    api = HfApi()
-    out_d = Path('/workspace/loopedqwen/runs/v3_bugopt/vllm_eval_stage1a_600')
-    if out_d.exists():
-        for p in out_d.glob('*'):
-            if p.is_file():
-                api.upload_file(path_or_fileobj=str(p), path_in_repo=f'v3_runs/vllm_eval_stage1a_600/{{p.name}}', repo_id='{hf_repo}')
-    lp = Path('/workspace/vllm_grid.log')
-    if lp.exists():
-        api.upload_file(path_or_fileobj=str(lp), path_in_repo='v3_runs/vllm_eval_stage1a_600/vllm_grid_{label}.log', repo_id='{hf_repo}')
-except Exception as e:
-    print('upload warn:', e)
-key = os.environ.get('RUNPOD_API_KEY', '')
-pid = os.environ.get('RUNPOD_POD_ID', '')
-if key and pid:
-    req = urllib.request.Request(
-        f'https://api.runpod.io/graphql?api_key={{key}}',
-        data=json.dumps({{'query': 'mutation(\\$id: String!) {{ podTerminate(input: {{podId: \\$id}}) }}', 'variables': {{'id': pid}}}}).encode(),
-        headers={{'Content-Type': 'application/json', 'User-Agent': 'v3-vllm-self-terminate'}},
-    )
-    try:
-        urllib.request.urlopen(req, timeout=20).read()
-        print('[{label}] Self-terminated pod', pid)
-    except Exception as e:
-        print('[{label}] Self-terminate error:', e)
-" || true
-}}
-trap 'exit 143' TERM INT
-trap self_terminate EXIT
-
+{end_of_job}
 cd /workspace/loopedqwen
 echo "[{label}] Downloading Qwen/Qwen3.8-27B + {ckpt_name} via hf_transfer..."
 /opt/vllm/bin/python -c "
@@ -287,6 +258,7 @@ def main() -> None:
     local_out = Path(args.local_out)
     local_out.mkdir(parents=True, exist_ok=True)
     active_pods: Dict[str, Tuple[str, str, int]] = {}
+    watches: Dict[str, JobWatch] = {}
     pod_rcs: Dict[str, int] = {}
     t0 = time.time()
     pods = PodGuard(api_key)
@@ -309,9 +281,11 @@ def main() -> None:
                 ssh_pub=ssh_pub,
             )
             active_pods["base_T1"] = (pid_a, host_a, port_a)
+            watches["base_T1"] = JobWatch(pods, pid_a, host_a, port_a, job="vllm_grid", max_secs=args.max_mins * 60)
         else:
             # 1. Boot Pod B (Looped T=2,3) FIRST so we validate the T=2 smoke gate in ~3m before launching T=1!
             passes_b = "2,3,1" if args.sequential else "2,3"
+            mins_b = args.max_mins * 2 if args.sequential else args.max_mins
             pid_b, host_b, port_b = boot_and_launch_worker(
                 pods=pods,
                 label="loop_T23",
@@ -321,13 +295,14 @@ def main() -> None:
                 hf_repo=args.hf_repo,
                 ckpt_hf_prefix=args.ckpt_hf_prefix,
                 ckpt_name=args.ckpt_name,
-                max_mins=(args.max_mins * 2 if args.sequential else args.max_mins),
+                max_mins=mins_b,
                 api_key=api_key,
                 hf_token=hf_token,
                 gh_token=gh_token,
                 ssh_pub=ssh_pub,
             )
             active_pods["loop_T23"] = (pid_b, host_b, port_b)
+            watches["loop_T23"] = JobWatch(pods, pid_b, host_b, port_b, job="vllm_grid", max_secs=mins_b * 60)
 
             # Tight 15s polling until [smoke T=2] succeeds on real CUDA hardware!
             print("[gate] Polling Pod loop_T23 every 15s until [smoke T=2] passes...", flush=True)
@@ -387,36 +362,41 @@ def main() -> None:
                         ssh_pub=ssh_pub,
                     )
                     active_pods["base_T1"] = (pid_a, host_a, port_a)
+                    watches["base_T1"] = JobWatch(
+                        pods, pid_a, host_a, port_a, job="vllm_grid", max_secs=args.max_mins * 60
+                    )
                 except Exception as exc:
                     print(f"[warn] Parallel base_T1 pod unavailable ({exc}); will run T=1 sequentially if needed.", flush=True)
 
         # 3. Monitor all active pods every 30s; terminate each pod the instant its work finishes
-        deadline = time.time() + (args.max_mins * 60) + 240
-        while active_pods and time.time() < deadline:
+        while active_pods:
             time.sleep(30)
             for lbl, (pid, h, p) in list(active_pods.items()):
+                watch = watches[lbl]
                 if not pod_alive_safe(api_key, pid):
-                    print(f"[poll {(time.time()-t0)/60:.1f}m] [{lbl}] Pod {pid} self-terminated cleanly!", flush=True)
-                    pod_rcs.setdefault(lbl, 0)
-                    pods.forget(pid)
+                    print(f"[poll {(time.time()-t0)/60:.1f}m] [{lbl}] Pod {pid} no longer exists.", flush=True)
+                    pod_rcs[lbl] = watch.gone()
+                    active_pods.pop(lbl, None)
+                    continue
+                if watch.overdue():
+                    watch.give_up()
+                    pod_rcs[lbl] = 1
+                    pods.terminate(pid)
                     active_pods.pop(lbl, None)
                     continue
                 try:
                     out = ssh_capture(
                         h,
                         p,
-                        "if [ -f /workspace/vllm_grid.rc ]; then echo DONE:$(cat /workspace/vllm_grid.rc); fi; "
-                        "grep -E '(>>>|<<<|\\[smoke)' /workspace/vllm_grid.log 2>/dev/null | tail -n 3 || tail -n 3 /workspace/vllm_grid.log 2>/dev/null || true",
+                        watch.command
+                        + "grep -E '(>>>|<<<|\\[smoke)' /workspace/vllm_grid.log 2>/dev/null | tail -n 3 || tail -n 3 /workspace/vllm_grid.log 2>/dev/null || true",
                     )
                 except Exception as exc:
                     print(f"[poll {(time.time()-t0)/60:.1f}m] [{lbl}] SSH transient ({exc})", flush=True)
                     continue
                 lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-                done_rc: Optional[int] = None
-                for ln in lines:
-                    if ln.startswith("DONE:"):
-                        done_rc = int(ln.split(":", 1)[1])
-                tail = " | ".join(ln for ln in lines if not ln.startswith("DONE:"))[-260:]
+                done_rc = watch.read(out)
+                tail = " | ".join(ln for ln in lines if not ln.startswith(("DONE:", "UPLOAD_FAILED:")))[-260:]
                 print(f"[poll {(time.time()-t0)/60:.1f}m] [{lbl}] {tail}", flush=True)
                 if done_rc is not None:
                     pod_rcs[lbl] = done_rc

@@ -614,7 +614,7 @@ class EndOfJobChecks:
         ended, out = self.run_launcher(ctrl_c_later)
         self.assertIsInstance(ended, KeyboardInterrupt)
         self.assertEqual(list(self.cloud.pods), ["pod1"])
-        self.assertRegex(out.splitlines()[-1], r"NOT uploaded and exist only on pod pod1.* scp -r -P 2222 root@192.0.2.1")
+        self.assertRegex("\n".join(out.splitlines()[-2:]), r"NOT uploaded and exist only on pod pod1.* scp -r -P 2222 root@192.0.2.1")
 
     def test_lost_results_are_never_a_success(self) -> None:
         ended, out = self.run_launcher(lambda _cloud, _t: "DONE:0\nUPLOAD_FAILED:-5")
@@ -809,6 +809,22 @@ class UncappedEndOfJobTest(EndOfJobChecks, RemoteJobCase):
         return {f"{out}/a_T2.jsonl": "v3_runs/vllm_eval_stage1a_80k/a_T2.jsonl"}
 
     log = "v3_runs/vllm_eval_stage1a_80k/vllm_uncapped_80k.log"
+
+
+class GridEndOfJobTest(EndOfJobChecks, RemoteJobCase):
+    module = "runpod_vllm_grid"
+    argv = ("--only-base-t1",)
+    results = {
+        "runs/v3_bugopt/vllm_eval_stage1a_600/a.jsonl": "v3_runs/vllm_eval_stage1a_600/a.jsonl",
+    }
+    log = "v3_runs/vllm_eval_stage1a_600/vllm_grid_base_T1.log"
+
+    def test_sequential_run_gets_the_time_that_its_pod_was_given(self) -> None:
+        self.argv = ("--sequential", "--max-mins", "75")  # the pod runs for up to 150 minutes
+        ended, _ = self.run_launcher(lambda _cloud, t: "DONE:0" if t > 140 * 60 else "[smoke T=2] ok")
+        self.assertEqual(ended, 0)
+        self.assertGreater(self.cloud.now - self.launched_at, 140 * 60)
+        self.assertEqual(self.cloud.pods, {})
 
 
 if __name__ == "__main__":
