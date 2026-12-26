@@ -1293,6 +1293,7 @@ class LoopedQwen38(nn.Module):
         cut_frozen: bool = True,
         ablate_adapters: Optional[bool] = None,
         control_t1: Optional[bool] = None,
+        skip_lm_head: bool = False,
     ):
         cfg = self.cfg
         ablate = self.ablate_adapters if ablate_adapters is None else ablate_adapters
@@ -1309,6 +1310,7 @@ class LoopedQwen38(nn.Module):
                 return self.forward_control_t1(
                     anchor,
                     logit_slice=logit_slice,
+                    skip_lm_head=skip_lm_head,
                     return_hidden=return_hidden,
                     capture_layers=capture_layers,
                     prelude_captured=pre_cap,
@@ -1350,6 +1352,7 @@ class LoopedQwen38(nn.Module):
                 coda_c,
                 bool(self.training and cfg.grad_checkpoint and cache is None),
                 logit_slice=logit_slice,
+                skip_lm_head=skip_lm_head,
                 return_hidden=return_hidden,
                 capture_set=cap_set,
                 captured=captured,
@@ -1384,6 +1387,7 @@ class LoopedQwen38(nn.Module):
                 deep_supervision=deep_supervision,
                 decode_passes=decode_passes,
                 logit_slice=logit_slice,
+                skip_lm_head=skip_lm_head,
                 return_core=return_core,
                 return_hidden=return_hidden,
                 capture_layers=capture_layers,
@@ -1474,6 +1478,7 @@ class LoopedQwen38(nn.Module):
                     coda_c,
                     ckpt,
                     logit_slice=logit_slice,
+                    skip_lm_head=skip_lm_head,
                     return_hidden=return_hidden and is_final,
                     capture_set=cap_set if is_final else None,
                     captured=captured if is_final else None,
@@ -1488,6 +1493,7 @@ class LoopedQwen38(nn.Module):
                 coda_c,
                 ckpt,
                 logit_slice=logit_slice,
+                skip_lm_head=skip_lm_head,
                 return_hidden=return_hidden,
                 capture_set=cap_set,
                 captured=captured,
@@ -1603,6 +1609,7 @@ class LoopedQwen38(nn.Module):
         cut_frozen=True,
         ablate_adapters=None,
         control_t1=None,
+        skip_lm_head=False,
     ):
         return self.forward(
             tokens,
@@ -1619,6 +1626,7 @@ class LoopedQwen38(nn.Module):
             cut_frozen=cut_frozen,
             ablate_adapters=ablate_adapters,
             control_t1=control_t1,
+            skip_lm_head=skip_lm_head,
         )
 
     def gate_diagnostics(self) -> Dict[str, float]:

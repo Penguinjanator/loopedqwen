@@ -281,6 +281,13 @@ def test_mtp_extraction_lora_merge_and_lossless_speculative_decoding(tmp_path: P
         assert spec_tokens == ref_tokens, f"MTP num_draft={n_draft} diverged from greedy AR!"
         assert stats.emitted_tokens == 18
 
+    # A prompt longer than the prefill step goes through the chunk loop, which skips the lm_head
+    for step_size in (1, 3, 5):
+        spec_tokens, _ = mtp_speculative_generate(
+            model, prompt, num_passes=2, max_tokens=18, prefill_step_size=step_size
+        )
+        assert spec_tokens == ref_tokens, f"MTP prefill_step_size={step_size} diverged from greedy AR!"
+
     # Verify think_cap graceful </think> closure
     end_seq = [499, 500]
     capped_tokens, cap_stats = mtp_speculative_generate(
@@ -296,6 +303,26 @@ def test_mtp_extraction_lora_merge_and_lossless_speculative_decoding(tmp_path: P
     assert capped_tokens[5:7] == end_seq
     assert len(capped_tokens) == 14
     model.unwrap_lora()
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {},
+        {"cache_prelude": True},
+        {"control_t1": True},
+        {"control_t1": True, "cache_prelude": True},
+    ],
+)
+def test_forward_skip_lm_head_returns_the_normed_hidden(kw: dict):
+    model = LoopedQwen38(make_mini_qwen38(quantize_8bit=False, seed=22), make_loop_cfg(num_passes=2))
+    perturb(model, scale=1e-2, seed=8)
+    model.eval()
+    ids = mx.array([[12, 24, 36, 48]], dtype=mx.int32)
+    logits = model.forward(ids, deep_supervision=False, **kw)
+    normed = model.forward(ids, deep_supervision=False, skip_lm_head=True, **kw)
+    assert normed.shape == (1, 4, 128)
+    assert bool(mx.allclose(model._project_logits(normed), logits, atol=1e-5).item())
 
 
 # ---------------------------------------------------------------------------
