@@ -46,11 +46,20 @@ def read_gh_token() -> str:
         return ""
 
 
+def _failure_text(exc: Exception) -> str:
+    """Describe a failed curl call without its command line, which holds the API key and tokens."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"no answer within {exc.timeout:.0f}s"
+    if isinstance(exc, subprocess.CalledProcessError):
+        return f"curl exited with code {exc.returncode}"
+    return f"{type(exc).__name__}: {exc}"
+
+
 def gql(api_key: str, query: str, variables: dict | None = None) -> dict:
     payload = {"query": query}
     if variables is not None:
         payload["variables"] = variables
-    last_err: Exception | None = None
+    last_err = ""
     for attempt in range(5):
         try:
             out = subprocess.check_output(
@@ -71,7 +80,7 @@ def gql(api_key: str, query: str, variables: dict | None = None) -> dict:
         except RuntimeError:
             raise
         except Exception as exc:
-            last_err = exc
+            last_err = _failure_text(exc)
             time.sleep(2 * (attempt + 1))
     raise RuntimeError(f"RunPod GraphQL unreachable after 5 IPv4 retries: {last_err}")
 
