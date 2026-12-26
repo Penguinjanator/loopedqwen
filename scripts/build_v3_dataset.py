@@ -44,7 +44,6 @@ import json
 import os
 import random
 import re
-import subprocess
 import sys
 import time
 import urllib.request
@@ -53,6 +52,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import pyarrow.parquet as pq
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from code_sandbox import require_sandbox, run_python
 
 MEROMORPHIC_REPO = "meromorphic/Qwen3.8-27B-Distillation-40K"
 UKISAI_REPO = "ukisai/Qwen3.8-27B-multi-turn-agent-sft"
@@ -200,18 +202,10 @@ def _has_valid_python(answer: str) -> bool:
 
 
 def _run_py_subprocess(script: str, timeout_s: float = 4.0) -> Tuple[bool, str, float]:
-    t0 = time.perf_counter()
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-I", "-c", script],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-        )
-        dt = time.perf_counter() - t0
-        return proc.returncode == 0, (proc.stdout + proc.stderr).strip(), dt
-    except subprocess.TimeoutExpired:
+    res = run_python(script, timeout_s=timeout_s)
+    if res.stopped == "timeout":
         return False, "TIMEOUT", timeout_s
+    return res.ok, (res.stdout + res.stderr).strip(), res.seconds
 
 
 def _verify_bugfix_worker(payload: Tuple[str, str, str]) -> Tuple[bool, str]:
@@ -1221,6 +1215,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--dry-run", action="store_true", help="Build a small 200-item sanity sample quickly")
     args = ap.parse_args()
+    require_sandbox()
 
     t0 = time.time()
     repo_root = Path(__file__).resolve().parent.parent

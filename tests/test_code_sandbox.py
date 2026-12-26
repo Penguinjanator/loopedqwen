@@ -175,3 +175,19 @@ def test_hard_frontier_confines_model_code(secret):
     assert verdict("while True:\n    pass  # never ends") == (False, "timeout_tc0")
     for attack in hostile_answers(secret):
         assert not verdict(attack + solve)[0], attack
+
+
+def test_dataset_builder_checks_its_own_programs_in_the_sandbox(secret):
+    import random
+
+    import build_v3_dataset as build
+
+    for attack in hostile_answers(secret):
+        assert not build._run_py_subprocess(attack + "assert add(2, 3) == 5\n")[0], attack
+    assert build._run_py_subprocess("while True: pass", timeout_s=1.0) == (False, "TIMEOUT", 1.0)
+    rng = random.Random(3)
+    assert all(build._verify_bugfix_worker(build._gen_multifile_bugfix(rng)[1])[0] for _ in range(4))
+    # Not a real task: those need seconds of CPU time and miss their time limit on a busy machine.
+    slow, fast = "import time\ndef f(): time.sleep(1)\n", "def f(): pass\n"
+    ok, speedup = build._verify_opt_worker((slow, fast, "f()", "f()"))
+    assert ok and speedup >= 2.0
