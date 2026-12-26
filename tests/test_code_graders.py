@@ -60,6 +60,7 @@ def test_livecodebench_grades_both_kinds_of_problem():
     stdin = _lcb([{"input": "2 3\n", "output": "5\n", "testtype": "stdin"},
                   {"input": "4 4\n", "output": "8", "testtype": "stdin"}])
     assert coding.grade_livecodebench(stdin, "print(sum(map(int, input().split())))")
+    assert coding.grade_livecodebench(stdin, "print(sum(map(int, open('/dev/stdin').read().split())))")
     assert not coding.grade_livecodebench(stdin, "print(5)")
     assert not coding.grade_livecodebench(stdin, "raise SystemExit(3)")
     call = _lcb([{"input": "2\n3", "output": "5", "testtype": "functional"}], func_name="add")

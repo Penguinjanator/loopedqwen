@@ -369,21 +369,22 @@ def _run(mode: str, source: str, stdin: str, timeout_s: float, files: Dict[str, 
         for name, text in {**files, "main.py": source}.items():
             Path(work, name).write_text(text, encoding="utf-8", errors="surrogatepass")
         argv = [sys.executable, "-I", os.path.join(work, "main.py")]
+        io_paths = [os.path.join(outer, n) for n in ("in", "out", "err")]
+        Path(io_paths[0]).write_text(stdin, encoding="utf-8", errors="surrogatepass")
         uid = random.SystemRandom().randrange(20000, 60000)
         if mode == "uid":
             os.chmod(outer, 0o711)
-            for path in [work, *(os.path.join(work, n) for n in os.listdir(work))]:
+            for path in [work, io_paths[0], *(os.path.join(work, n) for n in os.listdir(work))]:
                 os.chown(path, uid, uid)
         elif mode == "seatbelt":
             argv = ["/usr/bin/sandbox-exec", "-p", _seatbelt_profile(work), *argv]
-        read = ["/usr", "/lib", "/lib32", "/lib64", "/bin", "/etc/ld.so.cache", "/etc/localtime",
+        # Its own input: some programs open /dev/stdin, which leads to this file.
+        read = [io_paths[0], "/usr", "/lib", "/lib32", "/lib64", "/bin", "/etc/ld.so.cache", "/etc/localtime",
                 f"/etc/python{sys.version_info.major}.{sys.version_info.minor}",
                 "/dev/zero", "/dev/random", "/dev/urandom", "/sys/devices/system/cpu", *_python_paths()]
         status_r, status_w = os.pipe()
         spec = {"mode": mode, "argv": argv, "uid": uid, "read": read, "write": [work, "/dev/null"],
                 "status_fd": status_w, "cpu_s": 2 * int(timeout_s) + 5}
-        io_paths = [os.path.join(outer, n) for n in ("in", "out", "err")]
-        Path(io_paths[0]).write_text(stdin, encoding="utf-8", errors="surrogatepass")
         try:
             with open(io_paths[0], "rb") as fin, open(io_paths[1], "wb") as fout, open(io_paths[2], "wb") as ferr:
                 proc = subprocess.Popen(
