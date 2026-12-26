@@ -309,13 +309,20 @@ sync_hf_dir "runs/v41_progressive/stage2_rlvr160" "{args.hf_out_prefix}/runs/sta
 V41_FINAL_CKPT="runs/v41_progressive/stage2_rlvr160/ckpt_final.safetensors"
 """
 
+        if args.eval_only:  # not the downloaded checkpoints: Hugging Face can have newer ones by now
+            results = [
+                ("runs/v41_progressive", f"{args.hf_out_prefix}/runs", "*"),
+                ("runs/v41_progressive/drafter_v41", f"{args.hf_out_prefix}/runs/drafter_v41", None),
+            ]
+        else:
+            results = [("runs/v41_progressive", f"{args.hf_out_prefix}/runs", None)]
         end_of_job = exit_trap(
             "v41_pipeline",
             max_secs=max_secs,
             label="v4.1-pod",
             hf_repo=args.hf_staging_repo,
             uploads=[
-                ("runs/v41_progressive", f"{args.hf_out_prefix}/runs", None),
+                *results,
                 ("runs/v4_open_channel/eval_6arm", f"{args.hf_v4_prefix}/runs/eval_6arm", None),
             ],
             log_dest=f"{args.hf_out_prefix}/v41_pipeline.log",
@@ -347,7 +354,7 @@ if d.exists():
                 folder_path=str(d),
                 path_in_repo='$remote_path',
                 repo_id='{args.hf_staging_repo}',
-                ignore_patterns=['_*', '*_bench_cache*', '*_tmp_vllm*'],
+                ignore_patterns=['_*', '*_bench_cache*', '*_tmp_vllm*'{", 'stage*'" if args.eval_only else ''}],
             )
             break
         except Exception as e:

@@ -565,6 +565,7 @@ class ZeroTrainOrphanTest(ZeroTrainCase):
 
 
 FAKE_HUB = """
+import fnmatch
 import os
 from pathlib import Path
 BOX = Path(os.environ["BOX"])
@@ -585,8 +586,9 @@ class HfApi:
     def upload_folder(self, *, folder_path, path_in_repo, repo_id, ignore_patterns=()):
         self._check()
         for p in sorted(Path(folder_path).rglob("*")):
-            if p.is_file() and not p.name.startswith("_"):
-                _log(f"{path_in_repo}/{p.relative_to(folder_path)}")
+            rel = str(p.relative_to(folder_path))
+            if p.is_file() and not p.name.startswith("_") and not any(fnmatch.fnmatch(rel, i) for i in ignore_patterns):
+                _log(f"{path_in_repo}/{rel}")
 """
 
 # Imported by every Python process on the fake pod: nothing leaves this machine.
@@ -1050,6 +1052,34 @@ class V41EndOfJobTest(EndOfJobChecks, RemoteJobCase):
     log = "v41_progressive/v41_pipeline.log"
 
 
+class EvalOnlyChecks(EndOfJobChecks):
+    """The pod downloads a checkpoint; a training pod can publish a newer one before this pod ends."""
+
+    downloaded = ""
+
+    def work(self) -> str:
+        return super().work() + f"mkdir -p {Path(self.downloaded).parent}; echo old > {self.downloaded}\n"
+
+    def test_last_sync_of_the_job_leaves_the_checkpoint_out(self) -> None:
+        pod = self.pod()
+        folder = "/".join(self.downloaded.split("/")[:2])
+        pod.run_job(self.work() + f"trap - EXIT\nsync_hf_dir {folder} dest")
+        self.assertTrue(pod.events, pod.output)
+        self.assertEqual([e for e in pod.events if "ckpt" in e], [])
+
+
+class V41EvalOnlyEndOfJobTest(EvalOnlyChecks, RemoteJobCase):
+    module = "runpod_v41_smart"
+    argv = ("--eval-only",)
+    downloaded = "runs/v41_progressive/stage1_sft900/ckpt_best.safetensors"
+    results = {
+        "runs/v41_progressive/SCORECARD_V41.md": "v41_progressive/runs/SCORECARD_V41.md",
+        "runs/v41_progressive/drafter_v41/m.safetensors": "v41_progressive/runs/drafter_v41/m.safetensors",
+        "runs/v4_open_channel/eval_6arm/a.jsonl": "v4_open_channel/runs/eval_6arm/a.jsonl",
+    }
+    log = "v41_progressive/v41_pipeline.log"
+
+
 class V4EndOfJobTest(EndOfJobChecks, RemoteJobCase):
     module = "runpod_v4_open_channel"
     results = {
@@ -1126,6 +1156,17 @@ class Qwen4EndOfJobTest(EndOfJobChecks, RemoteJobCase):
         uploads = [f"upload {dest} rc_written=False" for dest in (self.results[ckpt], self.log)]
         self.assertEqual(pod.events, [*uploads, "terminate pod1"], pod.output)
         self.assertEqual(pod.read("qwen4_pipeline.rc"), "7")
+
+
+class Qwen4EvalOnlyEndOfJobTest(EvalOnlyChecks, RemoteJobCase):
+    module = "runpod_qwen4_35b_smart"
+    argv = ("--eval-only",)
+    downloaded = "runs/qwen4_35b_v41/stage2_sft/ckpt_best_alesha_v3.safetensors"
+    results = {
+        "runs/qwen4_35b_v41/SCORECARD_QWEN4_35B.md": "qwen4_35b_v41/runs/SCORECARD_QWEN4_35B.md",
+        "runs/qwen4_35b_v41/eval_6arm/a.jsonl": "qwen4_35b_v41/runs/eval_6arm/a.jsonl",
+    }
+    log = "qwen4_35b_v41/qwen4_pipeline.log"
 
 
 class ZeroTrainFinalSyncTest(ZeroTrainCase, RemoteJobCase):

@@ -886,6 +886,13 @@ sync_hf_dir "runs/qwen4_35b_v41/sushi_sidecars" "{args.hf_out_prefix}/runs/sushi
 rm -rf /workspace/anchors_qwen4_b12 /workspace/qwen4_35b_rows.jsonl
 """)
 
+        if args.eval_only:  # not the downloaded checkpoint: Hugging Face can have a newer one by now
+            results = [
+                ("runs/qwen4_35b_v41", f"{args.hf_out_prefix}/runs", "*"),
+                ("runs/qwen4_35b_v41/eval_6arm", f"{args.hf_out_prefix}/runs/eval_6arm", None),
+            ]
+        else:
+            results = [("runs/qwen4_35b_v41", f"{args.hf_out_prefix}/runs", None)]
         end_of_job = exit_trap(
             "qwen4_pipeline",
             max_secs=max_secs,
@@ -893,7 +900,7 @@ rm -rf /workspace/anchors_qwen4_b12 /workspace/qwen4_35b_rows.jsonl
             hf_repo=args.hf_staging_repo,
             uploads=[
                 ("data/qwen4_35b_traces", f"{args.hf_out_prefix}/data", None),
-                ("runs/qwen4_35b_v41", f"{args.hf_out_prefix}/runs", None),
+                *results,
             ],
             log_dest=f"{args.hf_out_prefix}/qwen4_pipeline.log",
         )
@@ -924,7 +931,7 @@ if d.exists():
                 folder_path=str(d),
                 path_in_repo='$remote_path',
                 repo_id='{args.hf_staging_repo}',
-                ignore_patterns=['_*', '*_bench_cache*', '*_tmp_vllm*'],
+                ignore_patterns=['_*', '*_bench_cache*', '*_tmp_vllm*'{", 'stage*'" if args.eval_only else ''}],
             )
             break
         except Exception as e:
