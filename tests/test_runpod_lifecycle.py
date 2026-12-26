@@ -618,6 +618,7 @@ class FakePod:
         self.stub("python3", f'exec "{sys.executable}" "$@"')
         self.stub("sleep", 'echo $(( $(cat "$BOX/clock") + $1 )) > "$BOX/clock"; [ $1 != 1 ] || exec /bin/sleep 0.1')
         self.stub("date", 'cat "$BOX/clock"')
+        self.stub("head", "true")
         if not Path("/usr/bin/timeout").exists():  # macOS
             self.stub("timeout", 'shift 3; exec "$@"')
         (box / "clock").write_text("1000000\n")
@@ -856,6 +857,14 @@ class EvalEndOfJobTest(EndOfJobChecks, RemoteJobCase):
         self.assertGreater(pod.elapsed, 7200)
         self.assertLess(pod.elapsed, 7200 + 900)
         self.assertRegex(pod.bash(self.poll_cmd).stdout, r"DONE:0\nUPLOAD_FAILED:-\d+")
+
+    def test_disk_space_is_kept_for_the_end_of_the_job(self) -> None:
+        pod = self.pod()
+        pod.stub("head", 'echo "$@" > "$BOX/head"; echo reserve')
+        pod.run_job('[ -s /workspace/.lq_reserve ] && echo kept > "$BOX/seen"; exit 0')
+        self.assertTrue((pod.box / "seen").exists())
+        self.assertEqual((pod.box / "head").read_text(), "-c 256M /dev/urandom\n")
+        self.assertFalse((pod.ws / ".lq_reserve").exists())
 
     def test_job_that_ignores_its_time_limit_is_killed(self) -> None:
         # At the limit `timeout` sends SIGTERM once; bash acts on it only when its child has ended.

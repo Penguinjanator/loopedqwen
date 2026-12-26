@@ -386,6 +386,7 @@ lq_put() { echo "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"; }
 self_terminate() {
   local ec=$? saved=no left end pause
   lq_ending
+  rm -f /workspace/.lq_reserve
   echo "[@LABEL@] Exiting ($ec). Uploading results, then self-terminating pod ${RUNPOD_POD_ID:-unknown}..."
   end=$(( $(date +%s) + @UPLOAD_SECS@ ))
   for pause in 0 20 60; do
@@ -412,6 +413,8 @@ LQ_LOG_PY
   sleep @READ_SECS@
   lq_terminate
 }
+# A job that fills the disk must not keep the log, the marker files and the upload from being written.
+head -c 256M /dev/urandom > /workspace/.lq_reserve || true
 @START_WATCHDOG@trap 'exit 143' TERM INT
 trap self_terminate EXIT
 """
