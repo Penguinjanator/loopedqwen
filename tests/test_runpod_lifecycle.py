@@ -314,5 +314,10 @@ class V41OrphanTest(OrphanPodCase):
         self.check_no_orphans("runpod_v41_smart")
 
 
+class UncappedOrphanTest(OrphanPodCase):
+    def test_no_orphans(self) -> None:
+        self.check_no_orphans("runpod_vllm_uncapped")
+
+
 if __name__ == "__main__":
     unittest.main()
