@@ -197,15 +197,21 @@ def resolve_adapter_checkpoint(ckpt_spec: Optional[str]) -> Optional[str]:
             meta_rel = ckpt_rel[: -len(".safetensors")] + ".json"
 
     if repo_id and ckpt_rel:
-        from huggingface_hub import hf_hub_download
+        from huggingface_hub import _CACHED_NO_EXIST, hf_hub_download, try_to_load_from_cache
+        from huggingface_hub.utils import EntryNotFoundError, LocalEntryNotFoundError
 
         logger.info("Fetching Looped Qwen3.8 adapter %s:%s from HuggingFace Hub...", repo_id, ckpt_rel)
         local_ckpt = hf_hub_download(repo_id=repo_id, filename=ckpt_rel)
         if meta_rel:
             try:
                 hf_hub_download(repo_id=repo_id, filename=meta_rel)
-            except Exception:
-                pass
+            except EntryNotFoundError as exc:
+                # Only a file that the repository does not have may be missing, not one that could not be fetched
+                absent = not isinstance(exc, LocalEntryNotFoundError) or (
+                    try_to_load_from_cache(repo_id, meta_rel) is _CACHED_NO_EXIST
+                )
+                if raw in _HF_VARIANT_PATHS or not absent:
+                    raise
         return local_ckpt
 
     return raw

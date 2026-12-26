@@ -63,3 +63,31 @@ def test_evaluations_hand_on_the_link(linked):
     ckpt = linked.with_name("ckpt_200.safetensors")
     ckpt.symlink_to(linked.resolve())
     assert tournament_checkpoints(linked.parent) == {"ckpt_200": str(ckpt)}
+
+
+@pytest.mark.parametrize("spec, cached, error, starts", [
+    ("v4", None, "gone", False),  # the published adapters have one
+    ("me/repo:a.safetensors", None, "gone", True),
+    ("me/repo:a.safetensors", None, "network", False),
+    ("me/repo:a.safetensors", None, "offline", False),
+    ("me/repo:a.safetensors", "known to be missing", "offline", True),
+])
+def test_settings_that_could_not_be_downloaded_stop_the_start(plugin, monkeypatch, spec, cached, error, starts):
+    import huggingface_hub
+    from huggingface_hub.utils import EntryNotFoundError, LocalEntryNotFoundError
+
+    failure = {"gone": EntryNotFoundError, "offline": LocalEntryNotFoundError, "network": ConnectionError}[error]
+
+    def download(repo_id, filename):
+        if filename.endswith(".json"):
+            raise failure("no .json")
+        return f"/cache/{filename}"
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache",
+                        lambda *_a, **_k: huggingface_hub._CACHED_NO_EXIST if cached else None)
+    if starts:
+        assert plugin.resolve_adapter_checkpoint(spec) == "/cache/a.safetensors"
+    else:
+        with pytest.raises(failure):
+            plugin.resolve_adapter_checkpoint(spec)
