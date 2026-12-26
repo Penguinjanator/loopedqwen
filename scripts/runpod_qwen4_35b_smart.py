@@ -36,7 +36,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from runpod_lifecycle import JobWatch, PodGuard, base_pod_name, create_pod_once, exit_trap
+from runpod_lifecycle import JobWatch, PodGuard, base_pod_name, create_pod_once, exit_trap, pod_cutoff
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -336,7 +336,7 @@ cp -f runs/qwen4_35b_v41/eval_6arm/SCORECARD_V4.md runs/qwen4_35b_v41/SCORECARD_
 sync_hf_dir "runs/qwen4_35b_v41" "{args.hf_out_prefix}/runs"
 echo "================ SHARD W3 COMPLETE ================"
 """
-        swap_cmd = (
+        swap_cmd = pod_cutoff() + (  # the old job and its kill switch are gone before the new job starts
             f"cat <<'EOF_Q4_FAST' > /workspace/run_qwen4_fast_sft_w3.sh\n{fast_sft_w3}\nEOF_Q4_FAST\n"
             "chmod +x /workspace/run_qwen4_fast_sft_w3.sh\n"
             "for p in $(pgrep -f '[r]un_qwen4_pipeline.sh|[t]rain_fp8_sft.py|[r]un_qwen4_fast_sft_w3.sh' || true); do\n"
@@ -410,7 +410,7 @@ echo "================ SHARD W3 COMPLETE ================"
                         if ssh_run(
                             cand_host,
                             cand_port,
-                            "curl -fsSL --max-time 8 -o /dev/null https://pypi.org/simple/vllm/ && "
+                            pod_cutoff() + "curl -fsSL --max-time 8 -o /dev/null https://pypi.org/simple/vllm/ && "
                             "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && "
                             "python3 -c \""
                             "import os, subprocess, time; "

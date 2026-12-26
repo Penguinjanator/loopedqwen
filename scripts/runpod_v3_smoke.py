@@ -217,7 +217,7 @@ def main() -> None:
     if args.gpu == "NVIDIA H100 80GB HBM3" and args.cloud == "COMMUNITY":
         candidates.extend([("NVIDIA H200", "COMMUNITY"), ("NVIDIA H100 80GB HBM3", "ALL")])
 
-    from runpod_lifecycle import PodGuard  # imports this module
+    from runpod_lifecycle import PodGuard, pod_cutoff  # imports this module
 
     pod_id = None
     t_start = time.time()
@@ -247,7 +247,8 @@ def main() -> None:
 
         # Wait a few seconds for sshd inside container to accept connections
         for attempt in range(12):
-            if ssh_run(host, port, "echo SSH_OK && nvidia-smi --query-gpu=name,memory.total --format=csv,noheader", timeout_s=30) == 0:
+            probe = "echo SSH_OK && nvidia-smi --query-gpu=name,memory.total --format=csv,noheader"
+            if ssh_run(host, port, pod_cutoff(45 * 60) + probe, timeout_s=30) == 0:
                 break
             print(f"[ssh] Retry {attempt+1}/12...", flush=True)
             time.sleep(5)

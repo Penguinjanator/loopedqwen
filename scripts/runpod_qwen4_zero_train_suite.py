@@ -38,6 +38,7 @@ from runpod_lifecycle import (
     PodGuard,
     create_pod_once,
     kill_switch,
+    pod_cutoff,
 )
 from runpod_v3_eval import scp_from, scp_to
 from runpod_v3_smoke import (
@@ -683,7 +684,7 @@ def main() -> None:
                         rc = ssh_run(
                             cand_host,
                             cand_port,
-                            "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && "
+                            pod_cutoff() + "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && "
                             "python3 -c \""
                             "import os, subprocess, time, mlx.core as mx; "
                             "a=mx.ones((128,128)); mx.eval(a@a); "

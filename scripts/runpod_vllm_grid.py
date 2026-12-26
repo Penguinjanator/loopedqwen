@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Dict, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runpod_lifecycle import JobWatch, PodGuard, exit_trap
+from runpod_lifecycle import JobWatch, PodGuard, exit_trap, pod_cutoff
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -128,7 +128,7 @@ def _boot_and_launch_worker(
                 if ssh_run(
                     cand_host,
                     cand_port,
-                    "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && "
+                    pod_cutoff() + "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && "
                     "python3 -c 'import torch; assert torch.cuda.is_available(); x = torch.ones(8, device=\"cuda\"); print(\"CUDA_OK\", torch.cuda.get_device_name(0))'",
                     timeout_s=45,
                 ) == 0:

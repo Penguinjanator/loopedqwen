@@ -520,6 +520,10 @@ class GridOrphanTest(OrphanPodCase):
 
 
 class SmokeOrphanTest(LauncherCase):
+    def test_pod_ends_itself_when_the_launcher_dies(self) -> None:
+        self.launch("runpod_v3_smoke")
+        self.assertIn("sleep 2700\nlq_terminate\n", self.cloud.commands[0])
+
     def test_closed_terminal(self) -> None:
         self.cloud.on_ssh = lambda _cloud, _cmd: (os.kill(os.getpid(), signal.SIGHUP), "")
         ended, _ = self.launch("runpod_v3_smoke")
@@ -623,6 +627,7 @@ class FakePod:
 
     def stub(self, name: str, body: str) -> None:
         path = self.box / "bin" / name
+        path.unlink(missing_ok=True)  # a running one keeps its text
         path.write_text(f"#!/bin/bash\n{body}\n")
         path.chmod(0o755)
 
@@ -636,8 +641,9 @@ class FakePod:
         # The script kills processes by name: give this pod its own name, or it would hit others here.
         text = text.replace("eval_public_coding", f"eval_{self.box.parent.name}_{self.box.name}")
         if not self.watchdog:  # it would move the clock all the time
-            text = text.replace(START_WATCHDOG, "lq_watchdog_pid=\n")
+            text = text.replace(START_WATCHDOG.partition("if [")[0], "lq_watchdog_pid=\n")
         text = text.replace("/workspace", str(self.ws)).replace("/opt/vllm/bin/python", "python3")
+        text = text.replace("/tmp/lq_cutoff", str(self.ws / "lq_cutoff"))
         return text.replace("/proc/1/environ", "/nonexistent").replace("/etc/rp_environment", "/nonexistent")
 
     def bash(self, text: str) -> subprocess.CompletedProcess:
@@ -691,12 +697,14 @@ class RemoteJobCase(LauncherCase):
 
     def run_launcher(self, state) -> tuple[object, str]:
         """`state(cloud, seconds since launch)` is what a poll of the pod prints."""
+        self.first_cmd = ""
         self.cloud.pods.clear()
         self.cloud.created.clear()
         self.cloud.pods.update({pod_id: {"id": pod_id, "name": "mine"} for pod_id in self.existing_pods})
         self.launched_at = None
 
         def on_ssh(cloud, cmd):
+            self.first_cmd = self.first_cmd or cmd
             found = re.search(r"cat <<'(EOF_\w+)' > (/workspace/\S+)\n(.*)\n\1\n", cmd, re.S)
             if found:
                 self.launched_at, self.script, self.launch_cmd = cloud.now, found[3], cmd
@@ -736,6 +744,30 @@ class EndOfJobChecks:
                 self.assertEqual(pod.read(f"{self.job}.rc"), rc)
                 self.assertIsNone(pod.read(f"{self.job}.upload_failed"))
                 self.assertIn(f"DONE:{rc}", pod.bash(self.poll_cmd).stdout)
+
+    def test_pod_ends_itself_when_the_launcher_dies_before_the_job_starts(self) -> None:
+        for job_starts in (False, True):
+            with self.subTest(job_starts=job_starts):
+                pod = self.pod()
+                pod.stub("nvidia-smi", "echo GPU")
+                pod.stub("curl", "true")
+                pod.stub("sleep", 'while [ ! -e "$BOX/go" ]; do /bin/sleep 0.05; done; echo $1 >> "$BOX/slept"')
+                self.addCleanup((pod.box / "go").touch)
+                for _ in range(2):  # the preflight is repeated until it works
+                    pod.bash(self.first_cmd + "\ntrue")
+                if job_starts:
+                    pod.stub("sleep", "true")
+                    pod.run_job("exit 0")
+                    pod.stub("sleep", "true")
+                (pod.box / "go").touch()
+                for _ in range(100):
+                    if job_starts or (pod.box / "events").exists():
+                        break
+                    REAL_RUN(["/bin/sleep", "0.05"])
+                REAL_RUN(["/bin/sleep", "0.2"])
+                self.assertEqual([e for e in pod.events if "upload" not in e], ["terminate pod1"])
+                if not job_starts:
+                    self.assertEqual((pod.box / "slept").read_text(), f"{2 * 3600}\n")
 
     def test_watchdog_ends_the_pod_when_the_shell_of_the_job_was_killed(self) -> None:
         pod = self.pod()
@@ -1038,6 +1070,7 @@ class Qwen4EndOfJobTest(EndOfJobChecks, RemoteJobCase):
         self.argv = ("--upgrade-live-pod", "192.0.2.1:2222")
         self.run_launcher(lambda _cloud, _t: "")
         self.assertNotEqual(self.script, first)
+        self.assertLess(self.launch_cmd.index("sleep 7200\nlq_terminate"), self.launch_cmd.index("kill -9"))
         pod.script = self.script
         pod.run_job(self.work() + "exit 7")
         ckpt = "runs/qwen4_35b_v41/stage2_sft/ckpt_best.safetensors"

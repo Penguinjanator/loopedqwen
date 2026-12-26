@@ -249,10 +249,7 @@ SLACK_SECS = 900  # includes the time the pod gives a job that ignores its time 
 RC_NOT_SAVED = 4  # the job ended well, but its results could not be uploaded
 RC_UNKNOWN = 3  # the pod was gone before its exit code could be read
 
-# Needs a bash function self_terminate that ends with lq_terminate. The script is started by
-# `timeout`, which sends one SIGTERM at the time limit: bash acts on it only when its current child
-# has ended, and a bash that is killed (out of memory) runs no exit trap at all.
-_KILL_SWITCH = r"""
+_TERMINATE = r"""
 lq_terminate() {
   local pause=15
   until @PYTHON@ - <<'LQ_TERMINATE_PY'
@@ -273,7 +270,12 @@ LQ_TERMINATE_PY
     [ $pause -ge 300 ] || pause=$(( pause * 2 ))
   done
 }
+"""
 
+# Needs a bash function self_terminate that ends with lq_terminate. The script is started by
+# `timeout`, which sends one SIGTERM at the time limit: bash acts on it only when its current child
+# has ended, and a bash that is killed (out of memory) runs no exit trap at all.
+_KILL_SWITCH = _TERMINATE + r"""
 lq_watchdog() {  # $1: the shell that runs the job
   set +eu
   trap '' TERM INT
@@ -300,8 +302,35 @@ lq_ending() {  # first command of self_terminate, after it has saved $?
 }
 """
 
-# Goes directly before the traps, after self_terminate.
-START_WATCHDOG = "lq_watchdog $$ &\nlq_watchdog_pid=$!\ndisown\n"
+# Goes directly before the traps, after self_terminate. From here on the job ends the pod, not pod_cutoff().
+START_WATCHDOG = """lq_watchdog $$ &
+lq_watchdog_pid=$!
+disown
+if [ -f /tmp/lq_cutoff.pid ]; then kill -KILL "$(cat /tmp/lq_cutoff.pid)" 2>/dev/null || true; rm -f /tmp/lq_cutoff.pid; fi
+"""
+
+_CUTOFF = r"""
+if ! kill -0 "$(cat /tmp/lq_cutoff.pid 2>/dev/null)" 2>/dev/null; then
+if [ -f /etc/rp_environment ]; then set -a; source /etc/rp_environment; set +a; fi
+if [ -r /proc/1/environ ]; then
+  eval "$(tr '\0' '\n' < /proc/1/environ | grep -E '^(RUNPOD_API_KEY|RUNPOD_POD_ID)=' | sed 's/^/export /')" || true
+fi
+[ -n "${RUNPOD_API_KEY:-}" ] || echo "[WARNING] No RUNPOD_API_KEY on this pod: it cannot terminate itself if this launcher dies."
+cat <<'LQ_CUTOFF' > /tmp/lq_cutoff.sh
+echo $$ > /tmp/lq_cutoff.pid
+@TERMINATE@
+sleep @SECS@
+lq_terminate
+LQ_CUTOFF
+nohup bash /tmp/lq_cutoff.sh > /tmp/lq_cutoff.log 2>&1 < /dev/null &
+fi
+"""
+
+
+def pod_cutoff(secs: int = 2 * 3600) -> str:
+    """Put this before the first command on a new pod: after `secs` the pod terminates itself unless a
+    job has started by then. For a launcher that ends without any clean-up (SIGKILL, power failure)."""
+    return _CUTOFF.replace("@TERMINATE@", _TERMINATE).replace("@PYTHON@", "python3").replace("@SECS@", str(secs))
 
 
 def kill_switch(max_secs: int, python: str = "python3") -> str:

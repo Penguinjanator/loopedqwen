@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runpod_lifecycle import RUN_TAG, JobWatch, PodGuard, exit_trap
+from runpod_lifecycle import RUN_TAG, JobWatch, PodGuard, exit_trap, pod_cutoff
 from runpod_v3_smoke import (
     read_gh_token,
     read_hf_token,
@@ -141,7 +141,7 @@ def main() -> None:
                         if ssh_run(
                             cand_host,
                             cand_port,
-                            "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && "
+                            pod_cutoff() + "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && "
                             "python3 -c 'import mlx.core as mx; assert mx.cuda.is_available(); print(\"MLX_CUDA_OK\", mx.__version__)'",
                             timeout_s=45,
                         ) == 0:

@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from runpod_lifecycle import JobWatch, PodGuard, exit_trap
+from runpod_lifecycle import JobWatch, PodGuard, exit_trap, pod_cutoff
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     read_gh_token,
@@ -118,7 +118,7 @@ def main() -> None:
                         if ssh_run(
                             cand_host,
                             cand_port,
-                            "curl -fsSL --max-time 8 -o /dev/null https://pypi.org/simple/vllm/ && "
+                            pod_cutoff() + "curl -fsSL --max-time 8 -o /dev/null https://pypi.org/simple/vllm/ && "
                             "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && "
                             "python3 -c 'import os, subprocess, time, mlx.core as mx; "
                             "drv=subprocess.check_output([\"nvidia-smi\",\"--query-gpu=driver_version\",\"--format=csv,noheader\"],text=True).strip(); "
