@@ -36,7 +36,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from runpod_lifecycle import PodGuard, base_pod_name, create_pod_once
+from runpod_lifecycle import JobWatch, PodGuard, base_pod_name, create_pod_once, exit_trap
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -205,6 +205,13 @@ def main() -> None:
             "vllm_looped_qwen38/vllm_looped_qwen38/modeling_looped_qwen4_exp.py",
         ):
             assert scp_to(u_host, u_port, str(ROOT / up_rel), f"/workspace/loopedqwen/{up_rel}") == 0
+        end_of_job = exit_trap(
+            "qwen4_pipeline",
+            label="q4-pod",
+            hf_repo=args.hf_staging_repo,
+            uploads=[("runs/qwen4_35b_v41", f"{args.hf_out_prefix}/runs", None)],
+            log_dest=f"{args.hf_out_prefix}/qwen4_pipeline.log",
+        )
         fast_sft_w3 = f"""#!/usr/bin/env bash
 set -euo pipefail
 if [ -f /etc/rp_environment ]; then set -a; source /etc/rp_environment; set +a; fi
@@ -241,39 +248,7 @@ if d.exists():
 " || true
 }}
 
-self_terminate() {{
-  local ec=$?
-  echo "$ec" > /workspace/qwen4_pipeline.rc
-  echo "[q4-pod] Exiting ($ec). Uploading final logs/checkpoints & self-terminating pod ${{RUNPOD_POD_ID}}..."
-  sync_hf_dir "runs/qwen4_35b_v41" "{args.hf_out_prefix}/runs"
-  python3 -c "
-import os, json, urllib.request
-from pathlib import Path
-try:
-    from huggingface_hub import HfApi
-    lp = Path('/workspace/qwen4_pipeline.log')
-    if lp.exists():
-        HfApi().upload_file(path_or_fileobj=str(lp), path_in_repo='{args.hf_out_prefix}/qwen4_pipeline.log', repo_id='{args.hf_staging_repo}')
-except Exception as e:
-    print('log upload warn:', e)
-key = os.environ.get('RUNPOD_API_KEY', '')
-pid = os.environ.get('RUNPOD_POD_ID', '')
-if key and pid:
-    req = urllib.request.Request(
-        f'https://api.runpod.io/graphql?api_key={{key}}',
-        data=json.dumps({{'query': 'mutation(\\$id: String!) {{ podTerminate(input: {{podId: \\$id}}) }}', 'variables': {{'id': pid}}}}).encode(),
-        headers={{'Content-Type': 'application/json', 'User-Agent': 'qwen4-progressive-self-terminate'}},
-    )
-    try:
-        urllib.request.urlopen(req, timeout=20).read()
-        print('[q4-pod] Self-terminated pod', pid)
-    except Exception as e:
-        print('[q4-pod] Self-terminate error:', e)
-" || true
-}}
-trap 'exit 143' TERM INT
-trap self_terminate EXIT
-
+{end_of_job}
 cd /workspace/loopedqwen
 export PATH="$HOME/.local/bin:/usr/local/bin:/workspace/uvbin:$PATH"
 if ! command -v uv >/dev/null 2>&1; then
@@ -364,6 +339,7 @@ echo "================ SHARD W3 COMPLETE ================"
             "for p in $(pgrep -f '[r]un_qwen4_pipeline.sh|[t]rain_fp8_sft.py|[r]un_qwen4_fast_sft_w3.sh' || true); do\n"
             "  if [ \"$p\" != \"$$\" ] && [ \"$p\" != \"$PPID\" ]; then kill -9 \"$p\" 2>/dev/null || true; fi\n"
             "done\n"
+            "rm -f /workspace/qwen4_pipeline.rc /workspace/qwen4_pipeline.upload_failed\n"
             "sleep 4\n"
             "nohup timeout --signal=TERM 21600 bash /workspace/run_qwen4_fast_sft_w3.sh >> /workspace/qwen4_pipeline.log 2>&1 < /dev/null &\n"
             "sleep 2 && ps aux | grep '[r]un_qwen4_fast_sft_w3.sh'\n"
@@ -891,6 +867,16 @@ sync_hf_dir "runs/qwen4_35b_v41/sushi_sidecars" "{args.hf_out_prefix}/runs/sushi
 rm -rf /workspace/anchors_qwen4_b12 /workspace/qwen4_35b_rows.jsonl
 """)
 
+        end_of_job = exit_trap(
+            "qwen4_pipeline",
+            label="q4-pod",
+            hf_repo=args.hf_staging_repo,
+            uploads=[
+                ("data/qwen4_35b_traces", f"{args.hf_out_prefix}/data", None),
+                ("runs/qwen4_35b_v41", f"{args.hf_out_prefix}/runs", None),
+            ],
+            log_dest=f"{args.hf_out_prefix}/qwen4_pipeline.log",
+        )
         remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
 if [ -f /etc/rp_environment ]; then set -a; source /etc/rp_environment; set +a; fi
@@ -927,40 +913,7 @@ if d.exists():
 " || true
 }}
 
-self_terminate() {{
-  local ec=$?
-  echo "$ec" > /workspace/qwen4_pipeline.rc
-  echo "[q4-pod] Exiting ($ec). Uploading final logs/checkpoints & self-terminating pod ${{RUNPOD_POD_ID}}..."
-  sync_hf_dir "data/qwen4_35b_traces" "{args.hf_out_prefix}/data"
-  sync_hf_dir "runs/qwen4_35b_v41" "{args.hf_out_prefix}/runs"
-  python3 -c "
-import os, json, urllib.request
-from pathlib import Path
-try:
-    from huggingface_hub import HfApi
-    lp = Path('/workspace/qwen4_pipeline.log')
-    if lp.exists():
-        HfApi().upload_file(path_or_fileobj=str(lp), path_in_repo='{args.hf_out_prefix}/qwen4_pipeline.log', repo_id='{args.hf_staging_repo}')
-except Exception as e:
-    print('log upload warn:', e)
-key = os.environ.get('RUNPOD_API_KEY', '')
-pid = os.environ.get('RUNPOD_POD_ID', '')
-if key and pid:
-    req = urllib.request.Request(
-        f'https://api.runpod.io/graphql?api_key={{key}}',
-        data=json.dumps({{'query': 'mutation(\\$id: String!) {{ podTerminate(input: {{podId: \\$id}}) }}', 'variables': {{'id': pid}}}}).encode(),
-        headers={{'Content-Type': 'application/json', 'User-Agent': 'qwen4-progressive-self-terminate'}},
-    )
-    try:
-        urllib.request.urlopen(req, timeout=20).read()
-        print('[q4-pod] Self-terminated pod', pid)
-    except Exception as e:
-        print('[q4-pod] Self-terminate error:', e)
-" || true
-}}
-trap 'exit 143' TERM INT
-trap self_terminate EXIT
-
+{end_of_job}
 cd /workspace/loopedqwen
 
 echo "=== STAGE 0: Install tiktoken/xgrammar, build /opt/vllm (with Qwen4 OCI fallback), & run Unit Gate ==="
@@ -1097,12 +1050,13 @@ echo "================ ALL QWEN4-35B STAGES COMPLETE ================"
             flush=True,
         )
 
-        deadline = t_start + max_secs + 240
-        while time.time() < deadline:
-            time.sleep(60)
+        rc = 1
+        watch = JobWatch(pods, pod_id, host, port, job="qwen4_pipeline", max_secs=max_secs, results=("runs", "data/qwen4_35b_traces"))
+        for _ in watch.polls(60):
             exists, running = pod_is_running(api_key, pod_id)
             if not exists:
-                print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} self-terminated cleanly!", flush=True)
+                print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} no longer exists.", flush=True)
+                rc = watch.gone()
                 break
             if not running:
                 time.sleep(10)
@@ -1111,10 +1065,15 @@ echo "================ ALL QWEN4-35B STAGES COMPLETE ================"
                     print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} entered EXITED state; terminating cleanly!", flush=True)
                     break
             try:
-                out = ssh_run_capture(host, port, "tail -n 3 /workspace/qwen4_pipeline.log 2>/dev/null | tr '\\n' ' | ' | tail -c 380")
+                out = ssh_run_capture(host, port, watch.command + "tail -n 3 /workspace/qwen4_pipeline.log 2>/dev/null | tr '\\n' ' | ' | tail -c 380")
                 print(f"[poll {(time.time()-t_start)/60:.1f}m] {out}", flush=True)
             except Exception:
                 print(f"[poll {(time.time()-t_start)/60:.1f}m] (SSH transient blip; pod {pod_id} RUNNING)", flush=True)
+                continue
+            done_rc = watch.read(out)
+            if done_rc is not None:
+                rc = done_rc
+                break
 
     finally:
         pods.close()
@@ -1128,7 +1087,7 @@ echo "================ ALL QWEN4-35B STAGES COMPLETE ================"
             )
         except Exception as exc:
             print(f"[q4-pod] Local download warn: {exc}", flush=True)
-    sys.exit(pods.exit_code(0))
+    sys.exit(pods.exit_code(rc))
 
 
 def ssh_run_capture(host: str, port: int, cmd: str) -> str:

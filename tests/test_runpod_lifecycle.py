@@ -560,7 +560,7 @@ class RemoteJobCase(LauncherCase):
 
     def pod(self) -> FakePod:
         self.run_launcher(lambda _cloud, _t: "DONE:0")
-        self.job = re.search(r"/workspace/(\w+)\.rc \]", self.poll_cmd)[1]
+        self.job = re.search(r"/workspace/(\w+)\.rc\b", self.script)[1]
         self.boxes += 1
         pod = FakePod(self.tmp / f"box{self.boxes}", self.script)
         (pod.ws / f"{self.job}.log").write_text("log\n")
@@ -825,6 +825,28 @@ class GridEndOfJobTest(EndOfJobChecks, RemoteJobCase):
         self.assertEqual(ended, 0)
         self.assertGreater(self.cloud.now - self.launched_at, 140 * 60)
         self.assertEqual(self.cloud.pods, {})
+
+
+class Qwen4EndOfJobTest(EndOfJobChecks, RemoteJobCase):
+    module = "runpod_qwen4_35b_smart"
+    results = {
+        "data/qwen4_35b_traces/a.jsonl": "qwen4_35b_v41/data/a.jsonl",
+        "runs/qwen4_35b_v41/stage2_sft/ckpt_best.safetensors": "qwen4_35b_v41/runs/stage2_sft/ckpt_best.safetensors",
+    }
+    log = "qwen4_35b_v41/qwen4_pipeline.log"
+
+    def test_script_of_a_hot_upgrade_ends_the_same_way(self) -> None:
+        pod = self.pod()
+        first = self.script
+        self.argv = ("--upgrade-live-pod", "192.0.2.1:2222")
+        self.run_launcher(lambda _cloud, _t: "")
+        self.assertNotEqual(self.script, first)
+        pod.script = self.script
+        pod.run_job(self.work() + "exit 7")
+        ckpt = "runs/qwen4_35b_v41/stage2_sft/ckpt_best.safetensors"
+        uploads = [f"upload {dest} rc_written=False" for dest in (self.results[ckpt], self.log)]
+        self.assertEqual(pod.events, [*uploads, "terminate pod1"], pod.output)
+        self.assertEqual(pod.read("qwen4_pipeline.rc"), "7")
 
 
 if __name__ == "__main__":

@@ -290,7 +290,18 @@ class JobWatch:
     for _ in watch.polls(60):  run watch.command on the pod, pass its output to watch.read()
     """
 
-    def __init__(self, pods: PodGuard, pod_id: str, host: str, port: int, *, job: str, max_secs: int) -> None:
+    def __init__(
+        self,
+        pods: PodGuard,
+        pod_id: str,
+        host: str,
+        port: int,
+        *,
+        job: str,
+        max_secs: int,
+        results: tuple[str, ...] = ("runs",),  # folders to name in the advice to copy them by hand
+    ) -> None:
+        self.results = results
         self.pods, self.pod_id, self.host, self.port, self.job = pods, pod_id, host, port, job
         # Counted from the launch, like the pod's own `timeout`, not from the search for a GPU.
         self.deadline = time.time() + max_secs + UPLOAD_SECS + READ_SECS + SLACK_SECS
@@ -348,11 +359,12 @@ class JobWatch:
             self.holding, self.late_polls = True, 0
             left = max(0, int(state["UPLOAD_FAILED"]))
             self.deadline = max(self.deadline, time.time() + left + READ_SECS + SLACK_SECS)
+            sources = " ".join(f"root@{self.host}:/workspace/loopedqwen/{folder}" for folder in self.results)
             self.pods.hold(
                 self.pod_id,
                 f"[CRITICAL] The results of {self.job} are NOT uploaded and exist only on pod {self.pod_id}. "
                 f"The pod keeps retrying and billing for {left // 60} more minutes, then terminates itself. "
-                f"Copy them now: scp -r -P {self.port} root@{self.host}:/workspace/loopedqwen/runs . "
+                f"Copy them now: scp -r -P {self.port} {sources} . "
                 "(Ctrl-C ends this launcher, not the pod.)",
             )
         return None
