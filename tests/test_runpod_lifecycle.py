@@ -309,5 +309,10 @@ class TrainOrphanTest(OrphanPodCase):
         self.check_no_orphans("runpod_v3_train")
 
 
+class V41OrphanTest(OrphanPodCase):
+    def test_no_orphans(self) -> None:
+        self.check_no_orphans("runpod_v41_smart")
+
+
 if __name__ == "__main__":
     unittest.main()
