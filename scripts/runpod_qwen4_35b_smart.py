@@ -18,10 +18,10 @@ Incorporates all adversarial-review fixes and `Qwen3.8-27B v4.1` learnings:
   4. **Wide-Open-Channel Two-Phase SFT + Progressive Margins + Non-Thinking `LoopCD` Gate:**
      - Stage 1: On-policy verified trace distillation (`FULL_DECODE_ONLY` CUDAGraphs,
        `>=400`-char `<think>` guard, `0.00%` eval contamination audit).
-     - Stage 2: Streaming `FP8 -> 4-bit MLX` conversion (`~20.5 GB` GPU footprint) +
-       `150`-step frozen-LoRA Phase-A gate opening + `750`-step Phase-B progressive
-       `T=3 < T=2 < d=1` SFT (`--lam-stop 0.0`, CoT elision, joint `Qwen4MoeMTP`).
-     - Stage 3: `150`-step Multi-Domain Progressive Contrastive GSPO RLVR.
+     - Stage 2: Boundary-12 anchors + native FP8 SFT with a fixed number of steps: `240`
+       (the first `60` with frozen LoRAs), `140` with `--v2-zero-lora`, `180` with
+       `--v22-hard-frontier`.
+     - Stage 3: Export and check of the Hibana and Sushi sidecars. There is no RLVR stage.
      - Stage 4: Paired 4-arm `vLLM` benchmark (`stock_t1`, `v41_d1_lora`,
        `v41_t2_cd020`, `v41_t3_cd015`) across `7` suites + `lcb_dsv41_all33` at
        `32,768` cap (auto-disabling `LoopCD` on non-thinking direct/tool suites).
@@ -123,10 +123,6 @@ def main() -> None:
     ap.add_argument("--n-bugfix", type=int, default=1100)
     ap.add_argument("--n-math", type=int, default=1000)
     ap.add_argument("--n-agent", type=int, default=700)
-    ap.add_argument("--steps-phase-a", type=int, default=150)
-    ap.add_argument("--steps-phase-b", type=int, default=750)
-    ap.add_argument("--rlvr-prompts", type=int, default=260)
-    ap.add_argument("--steps-rlvr", type=int, default=150)
     ap.add_argument("--max-hours", type=float, default=8.5, help="Hard time limit of the job on the pod. " + LIMIT_NOTE)
     ap.add_argument("--skip-distill", action="store_true")
     ap.add_argument("--eval-only", action="store_true")

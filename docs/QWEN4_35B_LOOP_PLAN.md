@@ -106,6 +106,8 @@ With **`FULL_DECODE_ONLY` CUDA Graphs (`mode=0`)** (`2.3×–3.2×` faster `vLLM
 | **Total (Single Clean End-to-End Run via `scripts/runpod_qwen4_35b_smart.py`)** | **`1× H100 80/94GB`** | **`<= 68 GB`** | **`5.2 – 7.0 hrs`** | **`$14.35 – $21.55`** |
 | **Recommended R&D Budget (with 1 Tuning/Ablation Buffer)** | **`1× H100 80/94GB`** | **`<= 68 GB`** | **`~8 – 10 hrs`** | **`$22.00 – $30.00`** |
 
+> **What the launcher runs today:** `scripts/runpod_qwen4_35b_smart.py` trains a fixed number of SFT steps (`240`, or `140` with `--v2-zero-lora`, or `180` with `--v22-hard-frontier`), exports the sidecars and evaluates. It does not run the `150` + `750` steps or the RLVR stage of this plan.
+
 > **Optional Zero-Cloud-SFT Alternative:** Because [qwen4_exp_mlx.py](../qwen4_exp_mlx.py) mmap-streams `ngram-table.safetensors` directly from SSD, `4`-bit MLX Stage 2 SFT can also run locally on a `96–128 GB` Apple Silicon Mac (`~38 GB` unified memory peak), reducing cloud spend to **`~$17–$25` total** (Stage 1 `vLLM` trace distillation + Stage 3 RLVR + Stage 4 `vLLM` evaluation on H100).
 
 ---

@@ -1169,6 +1169,11 @@ class Qwen4EndOfJobTest(EndOfJobChecks, RemoteJobCase):
         self.assertEqual(pod.events, [*uploads, "terminate pod1"], pod.output)
         self.assertEqual(pod.read("qwen4_pipeline.rc"), "7")
 
+    def test_step_options_that_nothing_reads_are_refused(self) -> None:
+        for option in ("--steps-phase-a", "--steps-phase-b", "--rlvr-prompts", "--steps-rlvr"):
+            ended, _ = self.launch(self.module, option, "10", "--local-out", str(self.tmp / "out"))
+            self.assertEqual((ended, self.cloud.created), (2, []), option)
+
 
 class Qwen4EvalOnlyEndOfJobTest(EvalOnlyChecks, RemoteJobCase):
     module = "runpod_qwen4_35b_smart"
