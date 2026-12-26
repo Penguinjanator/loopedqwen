@@ -772,5 +772,24 @@ class V41EndOfJobTest(EndOfJobChecks, RemoteJobCase):
     log = "v41_progressive/v41_pipeline.log"
 
 
+class V4EndOfJobTest(EndOfJobChecks, RemoteJobCase):
+    module = "runpod_v4_open_channel"
+    results = {
+        "runs/v4_open_channel/stage3_rlvr/ckpt_50.safetensors": "v4_open_channel/runs/stage3_rlvr/ckpt_50.safetensors",
+        "runs/v4_open_channel/eval_6arm/a.jsonl": "v4_open_channel/runs/eval_6arm/a.jsonl",
+    }
+    log = "v4_open_channel/v4_pipeline.log"
+
+
+class V4Stage4EndOfJobTest(EndOfJobChecks, RemoteJobCase):
+    module = "runpod_v4_open_channel"
+    argv = ("--only-stage4", "--shard-tag", "s1")
+    results = {
+        "runs/v4_open_channel/eval_6arm/a.jsonl": "v4_open_channel/runs/eval_6arm/a.jsonl",
+        "runs/v4_open_channel/drafter_v4/m.safetensors": "v4_open_channel/runs/drafter_v4/m.safetensors",
+    }
+    log = "v4_open_channel/v4_pipeline_s1.log"
+
+
 if __name__ == "__main__":
     unittest.main()
