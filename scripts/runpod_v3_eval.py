@@ -13,12 +13,12 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from runpod_lifecycle import RUN_TAG, LIMIT_NOTE, JobWatch, PodGuard, exit_trap, pod_cutoff
 from runpod_v3_smoke import (
     read_gh_token,
     read_hf_token,
     read_runpod_key,
     ssh_run,
-    terminate_pod,
     wait_for_ssh,
 )
 from runpod_v3_train import create_train_pod, pod_is_alive
@@ -50,6 +50,33 @@ def scp_from(host: str, port: int, src: str, dst: str) -> int:
     ])
 
 
+# Runs at the start of a new eval on an attached pod, once its own exit trap is set. The earlier
+# run is killed with SIGKILL, or its exit trap would terminate the pod; only the eval itself gets
+# SIGTERM and 20 s, so that the JSONL it writes stays whole. The .taken_over file tells the launcher of
+# the earlier run, if it still watches, not to terminate the pod.
+STOP_EARLIER_RUN = r"""
+mine=$(ps -o pgid= -p $$ | tr -d ' ')
+for old in $(pgrep -f '^(timeout .* )?bash /workspace/run_eval' || true); do
+  group=$(ps -o pgid= -p "$old" | tr -d ' ' || true)
+  if [ -z "$group" ] || [ "$group" = "$mine" ]; then continue; fi
+  old_job=$(ps -o args= -p "$old" | sed -n 's|.*/run_\(eval[a-z0-9_]*\)[.]sh.*|\1|p' || true)
+  [ -z "$old_job" ] || touch "/workspace/$old_job.taken_over"
+  for p in $(pgrep -g "$group" || true); do
+    case "$(ps -o args= -p "$p" || true)" in
+      *eval_public_coding.py*) kill -TERM "$p" 2>/dev/null || true ;;
+      *) kill -KILL "$p" 2>/dev/null || true ;;
+    esac
+  done
+done
+for _ in $(seq 20); do
+  pgrep -f '^[^ ]*python[^ ]* .*eval_public_coding[.]py' >/dev/null || break
+  sleep 1
+done
+# The pattern must not match the ssh shell that launches this script: it has the whole text in its arguments.
+pkill -KILL -f '^[^ ]*python[^ ]* .*eval_public_coding[.]py' || true
+"""
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--hf-repo", default="sliderforthewin/loopedqwen-v3-staging")
@@ -58,7 +85,7 @@ def main() -> None:
     ap.add_argument("--passes", default="1,2")
     ap.add_argument("--include-aime", action="store_true")
     ap.add_argument("--batch-size", type=int, default=8)
-    ap.add_argument("--max-mins", type=int, default=90)
+    ap.add_argument("--max-mins", type=int, default=90, help="Time limit of the evals on the pod. " + LIMIT_NOTE)
     ap.add_argument("--local-out", default="runs/v3_bugopt/eval_stage1a_600")
     ap.add_argument("--attach-pod-id", default=None)
     ap.add_argument("--attach-host", default=None)
@@ -85,6 +112,9 @@ def main() -> None:
     local_out = Path(args.local_out)
     local_out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
+    pods = PodGuard(api_key)
+    job = f"eval_{RUN_TAG}"  # own file names, so that nothing of an earlier run on the pod is read
+    launched = False
 
     try:
         if not pod_id:
@@ -105,6 +135,7 @@ def main() -> None:
                         continue
                     raise
 
+                pods.add(cand_id)
                 print(f"[eval] Probing MLX-CUDA on {cand_id} ({gpu_type}, {cloud_type})...", flush=True)
                 try:
                     cand_host, cand_port = wait_for_ssh(api_key, cand_id, timeout_s=300)
@@ -113,7 +144,7 @@ def main() -> None:
                         if ssh_run(
                             cand_host,
                             cand_port,
-                            "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && "
+                            pod_cutoff() + "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && "
                             "python3 -c 'import mlx.core as mx; assert mx.cuda.is_available(); print(\"MLX_CUDA_OK\", mx.__version__)'",
                             timeout_s=45,
                         ) == 0:
@@ -123,16 +154,14 @@ def main() -> None:
                     if ok:
                         pod_id, host, port = cand_id, cand_host, cand_port
                         break
-                    terminate_pod(api_key, cand_id)
+                    pods.terminate(cand_id)
                 except Exception as exc:
                     print(f"[eval] Preflight failed on {cand_id}: {exc}", flush=True)
-                    try:
-                        terminate_pod(api_key, cand_id)
-                    except Exception:
-                        pass
+                    pods.terminate(cand_id)
 
             if not pod_id:
                 raise RuntimeError("No healthy 80GB GPU available for eval")
+            pods.tidy(pod_id)
 
             prep_cmd = """set -euo pipefail
 if [ -f /etc/rp_environment ]; then set -a; source /etc/rp_environment; set +a; fi
@@ -154,8 +183,7 @@ mkdir -p /workspace/loopedqwen/data/public_benchmarks /workspace/loopedqwen/runs
             if args.include_aime and Path("/tmp/aime_2024.parquet").exists():
                 assert scp_to(host, port, "/tmp/aime_2024.parquet", "/workspace/loopedqwen/data/aime.parquet") == 0
         else:
-            print(f"[eval] Attached to existing eval pod {pod_id} ({host}:{port}); stopping any old eval_public_coding.py cleanly so JSONL resumes...", flush=True)
-            ssh_run(host, port, "pkill -f eval_public_coding.py || true; sleep 2", timeout_s=30)
+            print(f"[eval] Attaching to existing eval pod {pod_id} ({host}:{port}); the new run stops any earlier one and resumes its JSONL...", flush=True)
 
         aime_block = ""
         if args.include_aime:
@@ -171,6 +199,14 @@ python3 -u scripts/eval_public_coding.py \\
 """
 
         max_secs = args.max_mins * 60
+        end_of_job = exit_trap(
+            job,
+            max_secs=max_secs,
+            label="eval-pod",
+            hf_repo=args.hf_repo,
+            uploads=[("runs/v3_bugopt/eval_out", f"v3_runs/eval_{args.ckpt_name}", "**/*.jsonl")],
+            log_dest=f"v3_runs/eval_{args.ckpt_name}/eval_pod.log",
+        )
         remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
 if [ -f /etc/rp_environment ]; then set -a; source /etc/rp_environment; set +a; fi
@@ -179,42 +215,8 @@ if [ -r /proc/1/environ ]; then
   eval "$(tr '\\0' '\\n' < /proc/1/environ | grep -E '^(GITHUB_TOKEN|HF_TOKEN|RUNPOD_API_KEY|RUNPOD_POD_ID)=' | sed 's/^/export /')" || true
 fi
 
-self_terminate() {{
-  local ec=$?
-  echo "$ec" > /workspace/eval.rc
-  echo "[eval-pod] Exiting ($ec). Uploading eval JSONLs to HF & self-terminating pod ${{RUNPOD_POD_ID:-unknown}}..."
-  python3 -c "
-import os, json, urllib.request
-from pathlib import Path
-try:
-    from huggingface_hub import HfApi
-    api = HfApi()
-    for p in Path('/workspace/loopedqwen/runs/v3_bugopt/eval_out').rglob('*.jsonl'):
-        rel = p.relative_to('/workspace/loopedqwen/runs/v3_bugopt/eval_out')
-        api.upload_file(path_or_fileobj=str(p), path_in_repo=f'v3_runs/eval_{args.ckpt_name}/{{rel}}', repo_id='{args.hf_repo}')
-    lp = Path('/workspace/eval.log')
-    if lp.exists():
-        api.upload_file(path_or_fileobj=str(lp), path_in_repo='v3_runs/eval_{args.ckpt_name}/eval_pod.log', repo_id='{args.hf_repo}')
-except Exception as e:
-    print('upload warn:', e)
-key = os.environ.get('RUNPOD_API_KEY', '')
-pid = os.environ.get('RUNPOD_POD_ID', '')
-if key and pid:
-    req = urllib.request.Request(
-        f'https://api.runpod.io/graphql?api_key={{key}}',
-        data=json.dumps({{'query': 'mutation($id: String!) {{ podTerminate(input: {{podId: $id}}) }}', 'variables': {{'id': pid}}}}).encode(),
-        headers={{'Content-Type': 'application/json', 'User-Agent': 'v3-eval-self-terminate'}},
-    )
-    try:
-        urllib.request.urlopen(req, timeout=20).read()
-        print('[eval-pod] Self-terminated pod', pid)
-    except Exception as e:
-        print('[eval-pod] Self-terminate error:', e)
-" || true
-}}
-trap 'exit 143' TERM INT
-trap self_terminate EXIT
-
+{end_of_job}
+{STOP_EARLIER_RUN if args.attach_pod_id else ""}
 cd /workspace/loopedqwen
 if [ ! -f runs/v3_bugopt/eval_ckpt/{args.ckpt_name}.safetensors ]; then
   python3 -c "
@@ -246,21 +248,21 @@ python3 -u scripts/eval_public_coding.py \\
 echo "================ ALL EVALS COMPLETE ================"
 """
         wrapper = (
-            f"cat <<'EOF_V3_EVAL' > /workspace/run_eval.sh\n{remote_script}\nEOF_V3_EVAL\n"
-            f"chmod +x /workspace/run_eval.sh\n"
-            f"nohup timeout --signal=TERM {max_secs} bash /workspace/run_eval.sh > /workspace/eval.log 2>&1 < /dev/null &\n"
-            f"sleep 2 && ps aux | grep run_eval.sh | grep -v grep\n"
+            f"cat <<'EOF_V3_EVAL' > /workspace/run_{job}.sh\n{remote_script}\nEOF_V3_EVAL\n"
+            f"chmod +x /workspace/run_{job}.sh\n"
+            f"nohup timeout --signal=TERM {max_secs} bash /workspace/run_{job}.sh > /workspace/{job}.log 2>&1 < /dev/null &\n"
+            f"sleep 2 && ps aux | grep run_{job}.sh | grep -v grep\n"
         )
-        assert ssh_run(host, port, wrapper, timeout_s=60) == 0
+        assert ssh_run(host, port, wrapper, timeout_s=60) == 0, f"Failed to launch run_{job}.sh"
+        launched = True
+        pods.add(pod_id)  # an attached pod is ours to terminate only from here on
         print(f"[eval] Detached eval suite started on pod {pod_id} (dual kill-switch, cap={args.max_mins}m). Polling every 60s...", flush=True)
 
-        deadline = t0 + max_secs + 180
-        while time.time() < deadline:
-            time.sleep(60)
+        watch = JobWatch(pods, pod_id, host, port, job=job, max_secs=max_secs)
+        for _ in watch.polls(60):
             if not pod_is_alive(api_key, pod_id):
-                print(f"[eval-poll {(time.time()-t0)/60:.1f}m] Pod {pod_id} self-terminated cleanly!", flush=True)
-                pod_id = None
-                rc = 0
+                print(f"[eval-poll {(time.time()-t0)/60:.1f}m] Pod {pod_id} no longer exists.", flush=True)
+                rc = watch.gone()
                 break
             try:
                 out = subprocess.check_output(
@@ -272,7 +274,7 @@ echo "================ ALL EVALS COMPLETE ================"
                         "-o", "UserKnownHostsFile=/dev/null",
                         "-o", "ConnectTimeout=15",
                         f"root@{host}",
-                        "if [ -f /workspace/eval.rc ]; then echo DONE:$(cat /workspace/eval.rc); fi; tail -n 8 /workspace/eval.log 2>/dev/null || true",
+                        watch.command + f"tail -n 8 /workspace/{job}.log 2>/dev/null || true",
                     ],
                     text=True,
                     timeout=30,
@@ -281,21 +283,20 @@ echo "================ ALL EVALS COMPLETE ================"
                 print(f"[eval-poll {(time.time()-t0)/60:.1f}m] Transient SSH error ({exc}); retrying...", flush=True)
                 continue
             lines = [ln for ln in out.splitlines() if ln.strip()]
-            done_rc = None
-            for ln in lines:
-                if ln.startswith("DONE:"):
-                    done_rc = int(ln.split(":", 1)[1].strip())
-            tail = " | ".join(ln for ln in lines if not ln.startswith("DONE:"))[-280:]
+            done_rc = watch.read(out)
+            tail = " | ".join(ln for ln in lines if not ln.startswith(("DONE:", "UPLOAD_FAILED:", "TAKEN_OVER:")))[-280:]
             print(f"[eval-poll {(time.time()-t0)/60:.1f}m] {tail}", flush=True)
             if done_rc is not None:
                 rc = done_rc
                 break
     finally:
-        if pod_id and pod_is_alive(api_key, pod_id):
-            try:
-                terminate_pod(api_key, pod_id)
-            except Exception as exc:
-                print(f"[CRITICAL] Failed to terminate eval pod {pod_id}: {exc}", flush=True)
+        pods.close()
+        if args.attach_pod_id and not launched:
+            print(
+                f"[CRITICAL] The new eval did not start on pod {pod_id}, which holds earlier results. "
+                "It was not terminated: if nothing runs on it, it is still running and billing until you do.",
+                flush=True,
+            )
 
     # Pull all eval JSONLs & log from HF AFTER pod termination
     subprocess.call([
@@ -303,7 +304,7 @@ echo "================ ALL EVALS COMPLETE ================"
         f"from huggingface_hub import snapshot_download; "
         f"snapshot_download(repo_id='{args.hf_repo}', allow_patterns=['v3_runs/eval_{args.ckpt_name}/*'], local_dir='{local_out}')"
     ])
-    sys.exit(rc)
+    sys.exit(pods.exit_code(rc))
 
 
 if __name__ == "__main__":

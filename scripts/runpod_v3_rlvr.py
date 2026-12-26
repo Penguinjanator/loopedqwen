@@ -8,7 +8,7 @@ rollout generation runs at `1,200+ tok/s` in a clean subprocess before MLX-CUDA 
 250 GSPO + T=1 KL + LoopMTP steps + 400 MTP drafter alignment steps.
 
 Enforces dual kill-switches (`trap self_terminate EXIT` inside the pod + local
-`finally:` `terminate_pod`) so zero idle GPU billing can ever occur.
+`finally:` `PodGuard`) so zero idle GPU billing can ever occur.
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from runpod_lifecycle import LIMIT_NOTE, JobWatch, PodGuard, exit_trap, pod_cutoff
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -26,7 +27,6 @@ from runpod_v3_smoke import (
     read_hf_token,
     read_runpod_key,
     ssh_run,
-    terminate_pod,
     wait_for_ssh,
 )
 from runpod_v3_train import create_train_pod, pod_is_alive
@@ -44,7 +44,7 @@ def main() -> None:
     ap.add_argument("--mtp-seq-len", type=int, default=1536)
     ap.add_argument("--mtp-only", action="store_true", help="Run Stage 3 MTP directly from HF v3_runs/stage2_rlvr/ckpt_final")
     ap.add_argument("--memory-limit-gb", type=float, default=75.0)
-    ap.add_argument("--max-hours", type=float, default=2.8)
+    ap.add_argument("--max-hours", type=float, default=2.8, help="Time limit of the job on the pod. " + LIMIT_NOTE)
     ap.add_argument("--local-out", default="runs/v3_bugopt")
     args = ap.parse_args()
 
@@ -65,6 +65,7 @@ def main() -> None:
     port = 0
     rc = 1
     t_start = time.time()
+    pods = PodGuard(api_key)
 
     try:
         for gpu_type, cloud_type in candidates:
@@ -85,6 +86,7 @@ def main() -> None:
                     continue
                 raise
 
+            pods.add(cand_id)
             print(f"[rlvr] Probing MLX-CUDA on {cand_id} ({gpu_type}, {cloud_type})...", flush=True)
             try:
                 cand_host, cand_port = wait_for_ssh(api_key, cand_id, timeout_s=300)
@@ -93,7 +95,7 @@ def main() -> None:
                     if ssh_run(
                         cand_host,
                         cand_port,
-                        "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && "
+                        pod_cutoff() + "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && "
                         "python3 -c 'import mlx.core as mx; assert mx.cuda.is_available(); print(\"MLX_CUDA_OK\", mx.__version__)'",
                         timeout_s=45,
                     ) == 0:
@@ -103,19 +105,28 @@ def main() -> None:
                 if ok:
                     pod_id, host, port = cand_id, cand_host, cand_port
                     break
-                terminate_pod(api_key, cand_id)
+                pods.terminate(cand_id)
             except Exception as exc:
                 print(f"[rlvr] Preflight failed on {cand_id} ({exc}); terminating...", flush=True)
-                try:
-                    terminate_pod(api_key, cand_id)
-                except Exception:
-                    pass
+                pods.terminate(cand_id)
 
         if not pod_id:
             raise RuntimeError("No healthy MLX-CUDA GPU booted on RunPod")
+        pods.tidy(pod_id)
 
         max_secs = int(args.max_hours * 3600)
         mtp_only_flag = "1" if args.mtp_only else "0"
+        end_of_job = exit_trap(
+            "rlvr",
+            max_secs=max_secs,
+            label="rlvr-pod",
+            hf_repo=args.hf_repo,
+            uploads=[
+                ("runs/v3_bugopt/stage2_rlvr", "v3_runs/stage2_rlvr", None),
+                ("runs/v3_bugopt/drafter_final", "v3_runs/drafter_final", None),
+            ],
+            log_dest="v3_runs/drafter_final/mtp_pod.log" if args.mtp_only else "v3_runs/stage2_rlvr/rlvr_pod.log",
+        )
         remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
 if [ -f /etc/rp_environment ]; then set -a; source /etc/rp_environment; set +a; fi
@@ -126,46 +137,7 @@ if [ -r /proc/1/environ ]; then
   eval "$(tr '\\0' '\\n' < /proc/1/environ | grep -E '^(GITHUB_TOKEN|HF_TOKEN|RUNPOD_API_KEY|RUNPOD_POD_ID)=' | sed 's/^/export /')" || true
 fi
 
-self_terminate() {{
-  local ec=$?
-  echo "$ec" > /workspace/rlvr.rc
-  echo "[rlvr-pod] Exiting ($ec). Uploading final artifacts & self-terminating pod ${{RUNPOD_POD_ID:-unknown}}..."
-  python3 -c "
-import os, json, urllib.request
-from pathlib import Path
-try:
-    from huggingface_hub import HfApi
-    api = HfApi()
-    for sub, pfx in (('runs/v3_bugopt/stage2_rlvr', 'v3_runs/stage2_rlvr'), ('runs/v3_bugopt/drafter_final', 'v3_runs/drafter_final')):
-        d = Path('/workspace/loopedqwen') / sub
-        if d.exists():
-            for p in d.glob('*'):
-                if p.is_file() and not p.name.startswith('_'):
-                    api.upload_file(path_or_fileobj=str(p), path_in_repo=f'{{pfx}}/{{p.name}}', repo_id='{args.hf_repo}')
-    lp = Path('/workspace/rlvr.log')
-    if lp.exists():
-        log_dest = 'v3_runs/drafter_final/mtp_pod.log' if '{mtp_only_flag}' == '1' else 'v3_runs/stage2_rlvr/rlvr_pod.log'
-        api.upload_file(path_or_fileobj=str(lp), path_in_repo=log_dest, repo_id='{args.hf_repo}')
-except Exception as e:
-    print('upload warn:', e)
-key = os.environ.get('RUNPOD_API_KEY', '')
-pid = os.environ.get('RUNPOD_POD_ID', '')
-if key and pid:
-    req = urllib.request.Request(
-        f'https://api.runpod.io/graphql?api_key={{key}}',
-        data=json.dumps({{'query': 'mutation(\\$id: String!) {{ podTerminate(input: {{podId: \\$id}}) }}', 'variables': {{'id': pid}}}}).encode(),
-        headers={{'Content-Type': 'application/json', 'User-Agent': 'v3-rlvr-self-terminate'}},
-    )
-    try:
-        urllib.request.urlopen(req, timeout=20).read()
-        print('[rlvr-pod] Self-terminated pod', pid)
-    except Exception as e:
-        print('[rlvr-pod] Self-terminate error:', e)
-" || true
-}}
-trap 'exit 143' TERM INT
-trap self_terminate EXIT
-
+{end_of_job}
 REPO_URL="https://x-access-token:${{GITHUB_TOKEN}}@github.com/jasontitus/loopedqwen.git"
 rm -rf /workspace/loopedqwen
 git clone --branch feat/v3-bugopt --single-branch "$REPO_URL" /workspace/loopedqwen
@@ -252,13 +224,11 @@ echo "================ ALL STAGE 2 RLVR + STAGE 3 MTP COMPLETE ================"
         assert ssh_run(host, port, wrapper, timeout_s=60) == 0, "Failed launching remote run_rlvr.sh"
         print(f"[rlvr] Detached RLVR+MTP job started on pod {pod_id} (cap={args.max_hours}h)!", flush=True)
 
-        deadline = t_start + max_secs + 180
-        while time.time() < deadline:
-            time.sleep(45)
+        watch = JobWatch(pods, pod_id, host, port, job="rlvr", max_secs=max_secs)
+        for _ in watch.polls(45):
             if not pod_is_alive(api_key, pod_id):
-                print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} self-terminated cleanly!", flush=True)
-                pod_id = ""
-                rc = 0
+                print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} no longer exists.", flush=True)
+                rc = watch.gone()
                 break
             try:
                 out = subprocess.check_output(
@@ -266,7 +236,7 @@ echo "================ ALL STAGE 2 RLVR + STAGE 3 MTP COMPLETE ================"
                         "ssh", "-4", "-i", str(Path.home() / ".ssh/id_ed25519"), "-p", str(port),
                         "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                         "-o", "ConnectTimeout=15", f"root@{host}",
-                        "if [ -f /workspace/rlvr.rc ]; then echo DONE:$(cat /workspace/rlvr.rc); fi; tail -n 4 /workspace/rlvr.log 2>/dev/null || true",
+                        watch.command + "tail -n 4 /workspace/rlvr.log 2>/dev/null || true",
                     ],
                     text=True,
                     timeout=30,
@@ -275,21 +245,14 @@ echo "================ ALL STAGE 2 RLVR + STAGE 3 MTP COMPLETE ================"
                 print(f"[poll {(time.time()-t_start)/60:.1f}m] SSH retry ({exc})", flush=True)
                 continue
             lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-            done_rc = None
-            for ln in lines:
-                if ln.startswith("DONE:"):
-                    done_rc = int(ln.split(":", 1)[1].strip())
-            tail = " | ".join(ln for ln in lines if not ln.startswith("DONE:"))[-260:]
+            done_rc = watch.read(out)
+            tail = " | ".join(ln for ln in lines if not ln.startswith(("DONE:", "UPLOAD_FAILED:")))[-260:]
             print(f"[poll {(time.time()-t_start)/60:.1f}m] {tail}", flush=True)
             if done_rc is not None:
                 rc = done_rc
                 break
     finally:
-        if pod_id and pod_is_alive(api_key, pod_id):
-            try:
-                terminate_pod(api_key, pod_id)
-            except Exception as exc:
-                print(f"[CRITICAL] Failed terminating {pod_id}: {exc}", flush=True)
+        pods.close()
 
     local_out = Path(args.local_out)
     local_out.mkdir(parents=True, exist_ok=True)
@@ -298,7 +261,7 @@ echo "================ ALL STAGE 2 RLVR + STAGE 3 MTP COMPLETE ================"
         f"from huggingface_hub import snapshot_download; "
         f"snapshot_download(repo_id='{args.hf_repo}', allow_patterns=['v3_runs/stage2_rlvr/*', 'v3_runs/drafter_final/*'], local_dir='{local_out}')"
     ])
-    sys.exit(rc)
+    sys.exit(pods.exit_code(rc))
 
 
 if __name__ == "__main__":

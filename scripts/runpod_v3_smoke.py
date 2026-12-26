@@ -46,6 +46,10 @@ def read_gh_token() -> str:
         return ""
 
 
+class RunPodUnreachable(RuntimeError):
+    """No usable reply came back: the request may or may not have been carried out."""
+
+
 def _failure_text(exc: Exception) -> str:
     """Describe a failed curl call without its command line, which holds the API key and tokens."""
     if isinstance(exc, subprocess.TimeoutExpired):
@@ -70,13 +74,14 @@ def _redact(text: str, api_key: str, variables: dict | None) -> str:
     return text
 
 
-def gql(api_key: str, query: str, variables: dict | None = None) -> dict:
+def gql(api_key: str, query: str, variables: dict | None = None, *, attempts: int = 5) -> dict:
+    """Send one GraphQL request. Use attempts=1 for a request that must not be sent twice."""
     payload = {"query": query}
     if variables is not None:
         payload["variables"] = variables
     config = _curl_config(url=f"https://api.runpod.io/graphql?api_key={api_key}", data=json.dumps(payload))
     last_err = ""
-    for attempt in range(5):
+    for attempt in range(attempts):
         try:
             out = subprocess.check_output(
                 [
@@ -97,8 +102,9 @@ def gql(api_key: str, query: str, variables: dict | None = None) -> dict:
             raise
         except Exception as exc:
             last_err = _failure_text(exc)
-            time.sleep(2 * (attempt + 1))
-    raise RuntimeError(f"RunPod GraphQL unreachable after 5 IPv4 retries: {last_err}")
+            if attempt + 1 < attempts:
+                time.sleep(2 * (attempt + 1))
+    raise RunPodUnreachable(f"RunPod GraphQL unreachable after {attempts} IPv4 tries: {last_err}")
 
 
 def create_pod(api_key: str, *, gpu_type: str, image: str, cloud_type: str, hf_token: str, gh_token: str, ssh_pub: str) -> str:
@@ -133,7 +139,9 @@ def create_pod(api_key: str, *, gpu_type: str, image: str, cloud_type: str, hf_t
             "env": env,
         }
     }
-    res = gql(api_key, mutation, variables)["podFindAndDeployOnDemand"]
+    from runpod_lifecycle import create_pod_once  # imports this module
+
+    res = create_pod_once(api_key, mutation, variables)
     print(f"[runpod] Created pod {res['id']} ({res['name']}) image={res['imageName']}", flush=True)
     return res["id"]
 
@@ -209,8 +217,11 @@ def main() -> None:
     if args.gpu == "NVIDIA H100 80GB HBM3" and args.cloud == "COMMUNITY":
         candidates.extend([("NVIDIA H200", "COMMUNITY"), ("NVIDIA H100 80GB HBM3", "ALL")])
 
+    from runpod_lifecycle import PodGuard, pod_cutoff  # imports this module
+
     pod_id = None
     t_start = time.time()
+    pods = PodGuard(api_key)
     try:
         for gpu_type, cloud_type in candidates:
             try:
@@ -223,6 +234,7 @@ def main() -> None:
                     gh_token=gh_token,
                     ssh_pub=ssh_pub,
                 )
+                pods.add(pod_id)
                 break
             except RuntimeError as exc:
                 if "SUPPLY_CONSTRAINT" in str(exc):
@@ -235,7 +247,8 @@ def main() -> None:
 
         # Wait a few seconds for sshd inside container to accept connections
         for attempt in range(12):
-            if ssh_run(host, port, "echo SSH_OK && nvidia-smi --query-gpu=name,memory.total --format=csv,noheader", timeout_s=30) == 0:
+            probe = "echo SSH_OK && nvidia-smi --query-gpu=name,memory.total --format=csv,noheader"
+            if ssh_run(host, port, pod_cutoff(45 * 60) + probe, timeout_s=30) == 0:
                 break
             print(f"[ssh] Retry {attempt+1}/12...", flush=True)
             time.sleep(5)
@@ -283,11 +296,7 @@ echo "================ ALL SMOKE TESTS PASSED ================"
         print(f"[smoke] Remote script exited with code {rc} after {time.time() - t_start:.1f}s", flush=True)
         sys.exit(rc)
     finally:
-        if pod_id:
-            try:
-                terminate_pod(api_key, pod_id)
-            except Exception as exc:
-                print(f"[CRITICAL] Failed to terminate pod {pod_id}: {exc}", flush=True)
+        pods.close()
 
 
 if __name__ == "__main__":

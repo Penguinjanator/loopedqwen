@@ -3,7 +3,8 @@
 
 Executes end-to-end on a single 1x NVIDIA H200 (141 GB) pod (`jasontitus/loopedqwen-v3:cu128`
 for MLX-CUDA training + isolated `/opt/vllm` `vllm==0.34.0` for rollout & 6-arm evaluation),
-under a strict hard wall-clock & dollar budget (`<= $24`, dual pod self-termination kill-switches):
+under a hard time limit for the job (`--max-hours`; about `$24` with the time to save the results, up to
+two hours more if they cannot be uploaded) and dual pod self-termination kill-switches:
 
   * Stage 0 (Pod Preflight + Unit Parity Gate):
       Verifies CUDA >= 580 driver, `mlx.cuda.is_available()`, `vllm==0.34.0`, and runs
@@ -46,6 +47,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from runpod_lifecycle import LIMIT_NOTE, JobWatch, PodGuard, exit_trap, pod_cutoff
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -53,14 +55,15 @@ from runpod_v3_smoke import (
     read_hf_token,
     read_runpod_key,
     ssh_run,
-    terminate_pod,
     wait_for_ssh,
 )
-from runpod_v3_train import create_train_pod, pod_is_alive
+from runpod_v3_train import create_train_pod
 
 
 def pod_is_running(api_key: str, pod_id: str) -> tuple[bool, bool]:
-    """Return (exists, is_running_with_runtime)."""
+    """Return (exists, is_running_with_runtime). Anything but "running" is asked twice: the launchers
+    terminate the pod then, and RunPod reports `runtime: null` for a moment now and then."""
+    doubts = 0
     for attempt in range(5):
         try:
             res = gql(
@@ -69,10 +72,11 @@ def pod_is_running(api_key: str, pod_id: str) -> tuple[bool, bool]:
                 {"id": pod_id},
             )
             p = res.get("pod")
-            if not p:
-                return False, False
-            running = (p.get("desiredStatus") == "RUNNING") and (p.get("runtime") is not None)
-            return True, running
+            running = bool(p) and p.get("desiredStatus") == "RUNNING" and p.get("runtime") is not None
+            doubts += 1
+            if running or doubts == 2:
+                return bool(p), running
+            time.sleep(10)
         except Exception as exc:
             msg = str(exc)
             if "POD_NOT_FOUND" in msg or "not found" in msg.lower():
@@ -112,7 +116,7 @@ def main() -> None:
     ap.add_argument("--steps-rlvr", type=int, default=100)
     ap.add_argument("--steps-mtp", type=int, default=200)
     ap.add_argument("--memory-limit-gb", type=float, default=120.0)
-    ap.add_argument("--max-hours", type=float, default=4.6, help="Hard self-destruct ceiling (<$19 on H200)")
+    ap.add_argument("--max-hours", type=float, default=4.6, help="Hard time limit of the job on the pod (<$19 on H200). " + LIMIT_NOTE)
     ap.add_argument("--resume-stage3", action="store_true", help="Skip completed Stage 1A/1B/2 and resume from staged HF checkpoints directly into Stage 3 RLVR + Stage 4 Eval")
     ap.add_argument("--only-stage4", action="store_true", help="Skip completed Stage 1A/1B/2/3 RLVR and run Stage 4 10-arm vLLM evaluation first, followed by fast MTP drafter export")
     ap.add_argument("--only-arms", default="", help="Optional comma-separated subset of Stage 4 arms to run on this shard pod")
@@ -143,6 +147,7 @@ def main() -> None:
     port = 0
     rc = 1
     t_start = time.time()
+    pods = PodGuard(api_key)
 
     try:
         for _round in range(15):
@@ -164,19 +169,20 @@ def main() -> None:
                         continue
                     raise
 
+                pods.add(cand_id)
                 print(f"[v4-pod] Probing SSH + CUDA >=580 + MLX-CUDA + PyPI on {cand_id} ({gpu_type}, {cloud_type})...", flush=True)
                 try:
                     cand_host, cand_port = wait_for_ssh(api_key, cand_id, timeout_s=240)
                     if cand_host.startswith(("213.181.", "216.81.")):
                         print(f"[v4-pod] Skipping throttled subnet {cand_host}; terminating {cand_id}...", flush=True)
-                        terminate_pod(api_key, cand_id)
+                        pods.terminate(cand_id)
                         continue
                     ok = False
                     for _ in range(8):
                         if ssh_run(
                             cand_host,
                             cand_port,
-                            "curl -fsSL --max-time 8 -o /dev/null https://pypi.org/simple/vllm/ && "
+                            pod_cutoff() + "curl -fsSL --max-time 8 -o /dev/null https://pypi.org/simple/vllm/ && "
                             "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && "
                             "python3 -c 'import os, subprocess, time, mlx.core as mx; "
                             "drv=subprocess.check_output([\"nvidia-smi\",\"--query-gpu=driver_version\",\"--format=csv,noheader\"],text=True).strip(); "
@@ -194,13 +200,10 @@ def main() -> None:
                     if ok:
                         pod_id, host, port = cand_id, cand_host, cand_port
                         break
-                    terminate_pod(api_key, cand_id)
+                    pods.terminate(cand_id)
                 except Exception as exc:
                     print(f"[v4-pod] Preflight failed on {cand_id} ({exc}); terminating...", flush=True)
-                    try:
-                        terminate_pod(api_key, cand_id)
-                    except Exception:
-                        pass
+                    pods.terminate(cand_id)
             if pod_id:
                 break
             print("[v4-pod] Waiting 30s for H200 capacity...", flush=True)
@@ -208,6 +211,7 @@ def main() -> None:
 
         if not pod_id:
             raise RuntimeError("Could not boot a healthy 1x H200 pod with driver >=580 & MLX-CUDA")
+        pods.tidy(pod_id)
 
         # 1. Clone repo on pod & upload all local v4 files so exact tested code runs!
         init_cmd = """set -euo pipefail
@@ -365,13 +369,12 @@ python3 -u train_drafter.py \\
 sync_hf_dir "runs/v4_open_channel/drafter_v4" "runs/drafter_v4"
 """
         log_remote_name = f"v4_pipeline_{args.shard_tag}.log" if args.shard_tag.strip() else "v4_pipeline.log"
-        exit_sync_cmd = (
-            'sync_hf_dir "runs/v4_open_channel/eval_6arm" "runs/eval_6arm"\n'
-            + ("" if args.skip_mtp else '  sync_hf_dir "runs/v4_open_channel/drafter_v4" "runs/drafter_v4"\n')
-            if args.only_stage4
-            else 'sync_hf_dir "runs/v4_open_channel" "runs"\n'
-        )
-
+        if args.only_stage4:
+            uploads = [("runs/v4_open_channel/eval_6arm", f"{args.hf_out_prefix}/runs/eval_6arm", None)]
+            if not args.skip_mtp:
+                uploads.append(("runs/v4_open_channel/drafter_v4", f"{args.hf_out_prefix}/runs/drafter_v4", None))
+        else:
+            uploads = [("runs/v4_open_channel", f"{args.hf_out_prefix}/runs", None)]
         stage34_block = f"""
 echo "=== Downloading completed Stage 1B, Stage 2, & Stage 3 RLVR checkpoints from {args.hf_staging_repo}/{args.hf_out_prefix} ==="
 mkdir -p runs/v4_open_channel/stage1_phase_b runs/v4_open_channel/matched_t1_lora runs/v4_open_channel/stage3_rlvr runs/v4_open_channel/eval_6arm
@@ -458,6 +461,14 @@ echo "================ STAGE 4: Definitive 6-Arm Non-Confounded vLLM 0.34.0 Eval
 sync_hf_dir "runs/v4_open_channel/eval_6arm" "runs/eval_6arm"
 """
 
+        end_of_job = exit_trap(
+            "v4_pipeline",
+            max_secs=max_secs,
+            label="v4-pod",
+            hf_repo=args.hf_staging_repo,
+            uploads=uploads,
+            log_dest=f"{args.hf_out_prefix}/{log_remote_name}",
+        )
         remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
 if [ -f /etc/rp_environment ]; then set -a; source /etc/rp_environment; set +a; fi
@@ -494,39 +505,7 @@ if d.exists():
 " || true
 }}
 
-self_terminate() {{
-  local ec=$?
-  echo "$ec" > /workspace/v4_pipeline.rc
-  echo "[v4-pod] Exiting ($ec). Uploading final logs/checkpoints & self-terminating pod ${{RUNPOD_POD_ID}}..."
-  {exit_sync_cmd}
-  python3 -c "
-import os, json, urllib.request
-from pathlib import Path
-try:
-    from huggingface_hub import HfApi
-    lp = Path('/workspace/v4_pipeline.log')
-    if lp.exists():
-        HfApi().upload_file(path_or_fileobj=str(lp), path_in_repo='{args.hf_out_prefix}/{log_remote_name}', repo_id='{args.hf_staging_repo}')
-except Exception as e:
-    print('log upload warn:', e)
-key = os.environ.get('RUNPOD_API_KEY', '')
-pid = os.environ.get('RUNPOD_POD_ID', '')
-if key and pid:
-    req = urllib.request.Request(
-        f'https://api.runpod.io/graphql?api_key={{key}}',
-        data=json.dumps({{'query': 'mutation(\\$id: String!) {{ podTerminate(input: {{podId: \\$id}}) }}', 'variables': {{'id': pid}}}}).encode(),
-        headers={{'Content-Type': 'application/json', 'User-Agent': 'v4-open-channel-self-terminate'}},
-    )
-    try:
-        urllib.request.urlopen(req, timeout=20).read()
-        print('[v4-pod] Self-terminated pod', pid)
-    except Exception as e:
-        print('[v4-pod] Self-terminate error:', e)
-" || true
-}}
-trap 'exit 143' TERM INT
-trap self_terminate EXIT
-
+{end_of_job}
 cd /workspace/loopedqwen
 
 echo "=== STAGE 0: Install isolated /opt/vllm (vllm==0.34.0) & run MLX<->PyTorch + vLLM Plugin Gate ==="
@@ -578,22 +557,16 @@ echo "================ ALL V4 STAGES COMPLETE ================"
             flush=True,
         )
 
-        deadline = t_start + max_secs + 240
-        while time.time() < deadline:
-            time.sleep(60)
+        watch = JobWatch(pods, pod_id, host, port, job="v4_pipeline", max_secs=max_secs)
+        for _ in watch.polls(60):
             exists, running = pod_is_running(api_key, pod_id)
             if not exists:
-                print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} self-terminated cleanly!", flush=True)
-                pod_id = ""
-                rc = 0
+                print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} no longer exists.", flush=True)
+                rc = watch.gone()
                 break
             if not running:
                 print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} transitioned to EXITED/preempted; terminating...", flush=True)
-                try:
-                    terminate_pod(api_key, pod_id)
-                except Exception:
-                    pass
-                pod_id = ""
+                pods.terminate(pod_id)
                 rc = 2
                 break
             try:
@@ -602,7 +575,7 @@ echo "================ ALL V4 STAGES COMPLETE ================"
                         "ssh", "-4", "-i", str(Path.home() / ".ssh/id_ed25519"), "-p", str(port),
                         "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                         "-o", "ConnectTimeout=15", f"root@{host}",
-                        "if [ -f /workspace/v4_pipeline.rc ]; then echo DONE:$(cat /workspace/v4_pipeline.rc); fi; tail -n 5 /workspace/v4_pipeline.log 2>/dev/null || true",
+                        watch.command + "tail -n 5 /workspace/v4_pipeline.log 2>/dev/null || true",
                     ],
                     text=True,
                     timeout=30,
@@ -611,21 +584,14 @@ echo "================ ALL V4 STAGES COMPLETE ================"
                 print(f"[poll {(time.time()-t_start)/60:.1f}m] SSH retry ({exc})", flush=True)
                 continue
             lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-            done_rc = None
-            for ln in lines:
-                if ln.startswith("DONE:"):
-                    done_rc = int(ln.split(":", 1)[1].strip())
-            tail = " | ".join(ln for ln in lines if not ln.startswith("DONE:"))[-320:]
+            done_rc = watch.read(out)
+            tail = " | ".join(ln for ln in lines if not ln.startswith(("DONE:", "UPLOAD_FAILED:")))[-320:]
             print(f"[poll {(time.time()-t_start)/60:.1f}m] {tail}", flush=True)
             if done_rc is not None:
                 rc = done_rc
                 break
     finally:
-        if pod_id and pod_is_alive(api_key, pod_id):
-            try:
-                terminate_pod(api_key, pod_id)
-            except Exception as exc:
-                print(f"[CRITICAL] Failed terminating {pod_id}: {exc}", flush=True)
+        pods.close()
 
     print(f"[v4-pod] Downloading synced artifacts from {args.hf_staging_repo}/{args.hf_out_prefix} -> {local_out} ...", flush=True)
     subprocess.call([
@@ -633,7 +599,7 @@ echo "================ ALL V4 STAGES COMPLETE ================"
         f"from huggingface_hub import snapshot_download; "
         f"snapshot_download(repo_id='{args.hf_staging_repo}', allow_patterns=['{args.hf_out_prefix}/**'], local_dir='{local_out}')"
     ])
-    sys.exit(rc)
+    sys.exit(pods.exit_code(rc))
 
 
 if __name__ == "__main__":

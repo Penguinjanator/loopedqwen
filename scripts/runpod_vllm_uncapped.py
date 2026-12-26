@@ -11,7 +11,7 @@ Supports both:
      vs Final v3 Adapter at `T=2` and `T=3` with parallel pod support (`--passes`).
 
 Enforces dual kill-switches (`trap self_terminate EXIT` inside the pod + local `finally:`
-`terminate_pod` + RunPod GraphQL verification).
+`PodGuard` + RunPod GraphQL verification).
 """
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from runpod_lifecycle import LIMIT_NOTE, JobWatch, PodGuard, exit_trap, pod_cutoff
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -30,7 +31,6 @@ from runpod_v3_smoke import (
     read_hf_token,
     read_runpod_key,
     ssh_run,
-    terminate_pod,
     wait_for_ssh,
 )
 from runpod_v3_train import create_train_pod
@@ -50,7 +50,7 @@ def main() -> None:
     ap.add_argument("--cap-tokens", type=int, default=81920)
     ap.add_argument("--aime-trials", type=int, default=1)
     ap.add_argument("--clamp-pass-idx", default="", help="Optional VLLM_LOOPED_CLAMP_PASS_IDX (e.g. '2' for T=5,6 Gate 0)")
-    ap.add_argument("--max-mins", type=int, default=70)
+    ap.add_argument("--max-mins", type=int, default=70, help="Time limit of the evals on the pod. " + LIMIT_NOTE)
     ap.add_argument("--hf-out-prefix", default="v3_runs/vllm_eval_stage1a_80k")
     ap.add_argument("--local-out", default="runs/v3_bugopt/vllm_eval_stage1a_80k")
     ap.add_argument("--prev-dir", default="runs/v3_bugopt/vllm_eval_stage1a_600")
@@ -77,6 +77,7 @@ def main() -> None:
     host = ""
     port = 0
     t0 = time.time()
+    pods = PodGuard(api_key)
 
     try:
         for _wait_round in range(30):
@@ -98,19 +99,20 @@ def main() -> None:
                         continue
                     raise
 
+                pods.add(cand_id)
                 print(f"[{args.label}] Waiting for fast SSH on {cand_id} ({gpu_type}, {cloud_type})...", flush=True)
                 try:
                     cand_host, cand_port = wait_for_ssh(api_key, cand_id, timeout_s=150)
                     if cand_host.startswith("213.181."):
                         print(f"[{args.label}] Skipping throttled subnet {cand_host} on {cand_id}; terminating...", flush=True)
-                        terminate_pod(api_key, cand_id)
+                        pods.terminate(cand_id)
                         continue
                     ok = False
                     for _ in range(10):
                         if ssh_run(
                             cand_host,
                             cand_port,
-                            "curl -fsSL --max-time 6 -o /dev/null https://pypi.org/simple/vllm/ && "
+                            pod_cutoff() + "curl -fsSL --max-time 6 -o /dev/null https://pypi.org/simple/vllm/ && "
                             "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && "
                             "python3 -c 'import subprocess, torch; drv=subprocess.check_output([\"nvidia-smi\",\"--query-gpu=driver_version\",\"--format=csv,noheader\"],text=True).strip(); "
                             "assert int(drv.split(\".\")[0]) >= 580, f\"Driver {drv} < 580 (CUDA 13 required for vllm 0.34)\"; "
@@ -123,13 +125,10 @@ def main() -> None:
                     if ok:
                         pod_id, host, port = cand_id, cand_host, cand_port
                         break
-                    terminate_pod(api_key, cand_id)
+                    pods.terminate(cand_id)
                 except Exception as exc:
                     print(f"[{args.label}] Preflight failed on {cand_id} ({exc}); terminating...", flush=True)
-                    try:
-                        terminate_pod(api_key, cand_id)
-                    except Exception:
-                        pass
+                    pods.terminate(cand_id)
             if pod_id:
                 break
             print(f"[{args.label}] HBM3/H200 slot busy (waiting 30s for active H200 to finish)...", flush=True)
@@ -137,6 +136,7 @@ def main() -> None:
 
         if not pod_id:
             raise RuntimeError(f"[{args.label}] No healthy GPU pod booted within 150s")
+        pods.tidy(pod_id)
 
         print(f"[{args.label}] Installing vllm==0.34.0 via uv + cloning repo on {pod_id}...", flush=True)
         prep_cmd = """set -euo pipefail
@@ -247,6 +247,15 @@ mv runs/v3_bugopt/eval_ckpt/{args.ckpt_hf_prefix}/* runs/v3_bugopt/eval_ckpt/
   --hf-repo {args.hf_repo} \\
   --hf-out-prefix {args.hf_out_prefix}"""
 
+        end_of_job = exit_trap(
+            "vllm_uncapped",
+            max_secs=max_secs,
+            label=args.label,
+            hf_repo=args.hf_repo,
+            uploads=[(args.local_out, args.hf_out_prefix, "*")],
+            log_dest=f"{args.hf_out_prefix}/vllm_{args.label}.log",
+            python="/opt/vllm/bin/python",
+        )
         remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
 if [ -f /etc/rp_environment ]; then set -a; source /etc/rp_environment; set +a; fi
@@ -258,44 +267,7 @@ if [ -r /proc/1/environ ]; then
   eval "$(tr '\\0' '\\n' < /proc/1/environ | grep -E '^(GITHUB_TOKEN|HF_TOKEN|RUNPOD_API_KEY|RUNPOD_POD_ID)=' | sed 's/^/export /')" || true
 fi
 
-self_terminate() {{
-  local ec=$?
-  echo "$ec" > /workspace/vllm_uncapped.rc
-  echo "[{args.label}] Exiting ($ec). Uploading results to HF & self-terminating pod ${{RUNPOD_POD_ID:-unknown}}..."
-  /opt/vllm/bin/python -c "
-import os, json, urllib.request
-from pathlib import Path
-try:
-    from huggingface_hub import HfApi
-    api = HfApi()
-    out_d = Path('/workspace/loopedqwen/{args.local_out}')
-    if out_d.exists():
-        for p in out_d.glob('*'):
-            if p.is_file():
-                api.upload_file(path_or_fileobj=str(p), path_in_repo=f'{args.hf_out_prefix}/{{p.name}}', repo_id='{args.hf_repo}')
-    lp = Path('/workspace/vllm_uncapped.log')
-    if lp.exists():
-        api.upload_file(path_or_fileobj=str(lp), path_in_repo='{args.hf_out_prefix}/vllm_{args.label}.log', repo_id='{args.hf_repo}')
-except Exception as e:
-    print('upload warn:', e)
-key = os.environ.get('RUNPOD_API_KEY', '')
-pid = os.environ.get('RUNPOD_POD_ID', '')
-if key and pid:
-    req = urllib.request.Request(
-        f'https://api.runpod.io/graphql?api_key={{key}}',
-        data=json.dumps({{'query': 'mutation(\\$id: String!) {{ podTerminate(input: {{podId: \\$id}}) }}', 'variables': {{'id': pid}}}}).encode(),
-        headers={{'Content-Type': 'application/json', 'User-Agent': 'v3-vllm-uncapped-self-terminate'}},
-    )
-    try:
-        urllib.request.urlopen(req, timeout=20).read()
-        print('[{args.label}] Self-terminated pod', pid)
-    except Exception as e:
-        print('[{args.label}] Self-terminate error:', e)
-" || true
-}}
-trap 'exit 143' TERM INT
-trap self_terminate EXIT
-
+{end_of_job}
 cd /workspace/loopedqwen
 {dl_and_run_block}
 """
@@ -310,41 +282,31 @@ cd /workspace/loopedqwen
 
         print(f"[{args.label}] Detached 80k worker active on pod {pod_id} (passes={args.passes}, cap={args.max_mins}m)!", flush=True)
 
-        deadline = time.time() + max_secs + 240
-        rc_final = 0
-        while time.time() < deadline:
-            time.sleep(30)
+        rc_final = 1
+        watch = JobWatch(pods, pod_id, host, port, job="vllm_uncapped", max_secs=max_secs)
+        for _ in watch.polls(30):
             if not pod_alive_safe(api_key, pod_id):
-                print(f"[poll {(time.time()-t0)/60:.1f}m] [{args.label}] Pod {pod_id} self-terminated cleanly!", flush=True)
+                print(f"[poll {(time.time()-t0)/60:.1f}m] [{args.label}] Pod {pod_id} no longer exists.", flush=True)
+                rc_final = watch.gone()
                 break
             try:
                 out = ssh_capture(
                     host,
                     port,
-                    "if [ -f /workspace/vllm_uncapped.rc ]; then echo DONE:$(cat /workspace/vllm_uncapped.rc); fi; "
-                    "grep -E '(>>>|<<<|\\[RESULT|\\[TOURNAMENT|\\[queue|\\[smoke|\\[stream|\\[LoopCD)' /workspace/vllm_uncapped.log 2>/dev/null | tail -n 4 || tail -n 4 /workspace/vllm_uncapped.log 2>/dev/null || true",
+                    watch.command + "grep -E '(>>>|<<<|\\[RESULT|\\[TOURNAMENT|\\[queue|\\[smoke|\\[stream|\\[LoopCD)' /workspace/vllm_uncapped.log 2>/dev/null | tail -n 4 || tail -n 4 /workspace/vllm_uncapped.log 2>/dev/null || true",
                 )
             except Exception as exc:
                 print(f"[poll {(time.time()-t0)/60:.1f}m] [{args.label}] SSH transient ({exc})", flush=True)
                 continue
             lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-            done_rc = None
-            for ln in lines:
-                if ln.startswith("DONE:"):
-                    done_rc = int(ln.split(":", 1)[1])
-            tail = " | ".join(ln for ln in lines if not ln.startswith("DONE:"))[-280:]
+            done_rc = watch.read(out)
+            tail = " | ".join(ln for ln in lines if not ln.startswith(("DONE:", "UPLOAD_FAILED:")))[-280:]
             print(f"[poll {(time.time()-t0)/60:.1f}m] [{args.label}] {tail}", flush=True)
             if done_rc is not None:
                 rc_final = done_rc
-                terminate_pod(api_key, pod_id)
-                pod_id = ""
                 break
     finally:
-        if pod_id and pod_alive_safe(api_key, pod_id, retries=2):
-            try:
-                terminate_pod(api_key, pod_id)
-            except Exception as exc:
-                print(f"[CRITICAL] Failed terminating {pod_id}: {exc}", flush=True)
+        pods.close()
 
     print(f"[download] Syncing {args.hf_out_prefix} from {args.hf_repo} -> {local_out} ...", flush=True)
     subprocess.call([
@@ -359,7 +321,7 @@ cd /workspace/loopedqwen
                 p.replace(local_out / p.name)
     board = aggregate_uncapped_scoreboard(local_out)
     print(json.dumps(board, indent=2), flush=True)
-    sys.exit(0 if rc_final == 0 else 1)
+    sys.exit(pods.exit_code(0 if rc_final == 0 else 1))
 
 
 if __name__ == "__main__":
