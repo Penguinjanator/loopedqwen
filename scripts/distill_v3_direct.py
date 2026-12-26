@@ -14,7 +14,7 @@ What this script does:
      every completion genuinely matches Stock Qwen3.8-27B's Direct docstring /
      inline-comment style.
   4. Executes each completion's fenced Python code against real unit tests in a
-     sandboxed subprocess (timeout=4s) and keeps ONLY 100%-passing solutions.
+     sandbox (`code_sandbox.py`, timeout=4s) and keeps ONLY 100%-passing solutions.
   5. Merges passing Direct completions into `sft_train.jsonl`, `sft_train_2k.jsonl`,
      `sft_train_4k.jsonl`, updates `manifest.json`, and uploads the finalized v3
      dataset bundle to `sliderforthewin/loopedqwen-v3-staging`.
@@ -28,9 +28,7 @@ import json
 import os
 import random
 import re
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.request
@@ -40,6 +38,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pyarrow.parquet as pq
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_v3_dataset import (
     BenchmarkDedup,
@@ -48,6 +47,7 @@ from build_v3_dataset import (
     discover_parquet_urls,
     download_cached,
 )
+from code_sandbox import require_sandbox, run_python
 
 PY_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
@@ -71,54 +71,29 @@ def verify_problem_solution(problem: dict, code: str, timeout_s: float = 4.0) ->
     if not code or len(code) < 15:
         return False, "empty_code"
     harness = problem["harness"]
-    with tempfile.TemporaryDirectory(prefix="v3_ver_") as td:
-        td_path = Path(td)
-        if harness == "kodcode":
-            (td_path / "solution.py").write_text(code + "\n")
-            (td_path / "test_sol.py").write_text(problem["test_code"] + "\n")
-            runner = (
-                "import sys, types\n"
-                "sys.path.insert(0, '.')\n"
-                "import test_sol\n"
-                "ran = 0\n"
-                "for k, v in list(vars(test_sol).items()):\n"
-                "    if k.startswith('test_') and callable(v):\n"
-                "        v()\n"
-                "        ran += 1\n"
-                "assert ran > 0, 'no tests ran'\n"
-            )
-            cmd = [sys.executable, "-I", "-c", runner]
-        elif harness == "leetcode":
-            prefix = problem.get("prefix_code", "")
-            entry = problem["entry_point"]
-            script = (
-                f"{prefix}\n\n{code}\n\n{problem['test_code']}\n\n"
-                f"check({entry})\n"
-            )
-            (td_path / "run.py").write_text(script)
-            cmd = [sys.executable, "-I", "run.py"]
-        else:  # mbpp
-            setup = problem.get("prefix_code", "")
-            script = f"{setup}\n\n{code}\n\n{problem['test_code']}\n"
-            (td_path / "run.py").write_text(script)
-            cmd = [sys.executable, "-I", "run.py"]
-
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=td,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-            )
-            if proc.returncode == 0:
-                return True, "ok"
-            err = (proc.stderr or proc.stdout).strip().splitlines()
-            return False, (err[-1][:160] if err else f"rc={proc.returncode}")
-        except subprocess.TimeoutExpired:
-            return False, "timeout"
-        except Exception as exc:
-            return False, str(exc)[:160]
+    files = {}
+    if harness == "kodcode":
+        files = {"solution.py": code + "\n", "test_sol.py": problem["test_code"] + "\n"}
+        script = (
+            "import sys, types\n"
+            "sys.path.insert(0, '.')\n"
+            "import test_sol\n"
+            "ran = 0\n"
+            "for k, v in list(vars(test_sol).items()):\n"
+            "    if k.startswith('test_') and callable(v):\n"
+            "        v()\n"
+            "        ran += 1\n"
+            "assert ran > 0, 'no tests ran'\n"
+        )
+    elif harness == "leetcode":
+        script = (
+            f"{problem.get('prefix_code', '')}\n\n{code}\n\n{problem['test_code']}\n\n"
+            f"check({problem['entry_point']})\n"
+        )
+    else:  # mbpp
+        script = f"{problem.get('prefix_code', '')}\n\n{code}\n\n{problem['test_code']}\n"
+    res = run_python(script, files=files, timeout_s=timeout_s)
+    return res.ok, res.reason
 
 
 # ---------------------------------------------------------------------------
@@ -424,6 +399,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
+    require_sandbox()
     t_start = time.time()
     deadline = t_start + args.max_hours * 3600.0
     repo_root = Path(__file__).resolve().parent.parent
