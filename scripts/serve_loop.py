@@ -132,6 +132,15 @@ class FixedModel:
         self.model = None
 
 
+def effective_think_cap(think_cap: int, max_tokens: int, reserve: int) -> int:
+    """Lower ``think_cap`` so that a quarter of ``max_tokens`` is left for the answer.
+
+    ``reserve`` is the least that must be left: the closing sequence and one round of
+    drafts. 0 means no cap, as with ``--think-cap 0`` or a limit too small for both.
+    """
+    return max(0, min(think_cap, max_tokens - max(reserve, max_tokens // 4)))
+
+
 @dataclass
 class GenerationThreadJob:
     """Work for the generation thread; it is queued like a completion request."""
@@ -271,14 +280,18 @@ class BenchmarkAPI(APIHandler):
             chat_template_kwargs=self.body.get("chat_template_kwargs"),
         )
 
-        def _generate() -> tuple[list[int], list[int], float]:
+        def _generate() -> tuple[list[int], str, list[int], float]:
             # Same prompt as on the normal path; also caps args.max_tokens to the context.
-            prompt_ids = generator._tokenize(tok, request, args)[0]
-            think_cap = (
-                provider.cli_args.think_cap
-                if args.chat_template_kwargs["enable_thinking"]
-                else None
-            )
+            prompt_ids, *_, state = generator._tokenize(tok, request, args)
+            num_draft = provider.cli_args.num_draft_tokens
+            think_end, think_cap = None, 0
+            if args.chat_template_kwargs["enable_thinking"]:
+                think_end = tok.encode("</think>\n\n", add_special_tokens=False)
+                think_cap = effective_think_cap(
+                    provider.cli_args.think_cap,
+                    args.max_tokens,
+                    reserve=len(think_end) + num_draft + 1,
+                )
             t0 = time.perf_counter()
             tokens = [
                 s.token
@@ -286,20 +299,20 @@ class BenchmarkAPI(APIHandler):
                     provider.model,
                     prompt_ids,
                     max_tokens=args.max_tokens,
-                    num_draft=provider.cli_args.num_draft_tokens,
+                    num_draft=num_draft,
                     eos_token_ids=eos_ids,
-                    think_end_tokens=(
-                        tok.encode("</think>\n\n", add_special_tokens=False) if think_cap else None
-                    ),
+                    think_end_tokens=think_end if think_cap else None,
                     think_cap=think_cap,
                     prefill_step_size=provider.cli_args.prefill_step_size,
                     stats_out=stats,
                 )
             ]
-            return prompt_ids, tokens, time.perf_counter() - t0
+            return prompt_ids, state, tokens, time.perf_counter() - t0
 
         try:
-            prompt_ids, out_ids, elapsed = generator.run_on_generation_thread(_generate, model)
+            prompt_ids, state, out_ids, elapsed = generator.run_on_generation_thread(
+                _generate, model
+            )
         except Exception as exc:
             logging.exception("MTP generation failed")
             self.send_json({"error": str(exc)}, 400 if isinstance(exc, ValueError) else 500)
@@ -313,7 +326,8 @@ class BenchmarkAPI(APIHandler):
             rc, _, rest = raw_text.rpartition("</think>")
             reasoning_content = rc.replace("<think>", "").strip()
             content = rest.lstrip("\n")
-        elif on and "<think>" in raw_text:
+        elif on and (state == "reasoning" or "<think>" in raw_text):
+            # The limit was reached while thinking (the prompt may hold the <think> tag).
             reasoning_content = raw_text.replace("<think>", "").strip()
             content = ""
 
@@ -388,7 +402,13 @@ def main():
     parser.add_argument("--enable-mtp", action="store_true", help="Enable native BF16 MTP speculative decoding")
     parser.add_argument("--mtp-weights", type=Path, default=None)
     parser.add_argument("--num-draft-tokens", type=int, default=1)
-    parser.add_argument("--think-cap", type=int, default=12000, help="Gracefully close </think> before hitting max_tokens")
+    parser.add_argument(
+        "--think-cap",
+        type=int,
+        default=12000,
+        help="With --enable-mtp: close </think> after this many tokens, or earlier so that "
+        "a quarter of max_tokens is left for the answer (0 disables)",
+    )
     parser.add_argument("--prompt-cache-size", type=int, default=8)
     args = parser.parse_args()
     if args.checkpoint is None:

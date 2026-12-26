@@ -791,18 +791,14 @@ def mtp_speculative_stream(
         return
     yield SpecStep(first_tok, first_lp, None, from_draft=False)
 
-    think_closed = think_end_tokens is None
+    # The first token of the closing sequence is </think> itself: once it is out, the
+    # rest of the sequence can differ and must not make the cap close a second time.
     end_seq = list(think_end_tokens) if think_end_tokens else []
-    recent_window: List[int] = [first_tok]
+    think_closed = not end_seq or first_tok == end_seq[0]
 
     def _update_think_state(tok: int):
         nonlocal think_closed
-        if think_closed:
-            return
-        recent_window.append(tok)
-        if len(recent_window) > max(8, len(end_seq) + 2):
-            del recent_window[0]
-        if end_seq and recent_window[-len(end_seq) :] == end_seq:
+        if not think_closed and tok == end_seq[0]:
             think_closed = True
 
     draft_tokens = _draft_with_mtp(

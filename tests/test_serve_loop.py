@@ -242,3 +242,34 @@ def test_mtp_path_reads_the_same_prompt_as_the_normal_path(serve):
 
     status, reply = s.post(messages=[{"role": "user", "content": "t5 " * 5000}])
     assert status == 400 and "exceeds the served context" in reply["error"]
+
+
+def test_thinking_leaves_room_for_an_answer(serve):
+    # --think-cap defaults to 12000 and --max-tokens to 4096: the cap has to follow the limit.
+    s = serve()
+    for max_tokens in (5, 16, 40):
+        _, reply = s.post(model=THINKING, max_tokens=max_tokens)
+        choice = reply["choices"][0]
+        assert reply["speculative"]["think_capped"] is True
+        assert choice["message"]["reasoning_content"]
+        assert "</think>" not in choice["message"]["content"]
+        answer = choice["message"]["content"].split()
+        assert len(answer) >= max(1, max_tokens // 4 - 3), max_tokens
+        assert reply["usage"]["completion_tokens"] == max_tokens
+
+
+def test_unfinished_thinking_is_not_the_answer(serve):
+    s = serve("--think-cap", "0")
+    _, reply = s.post(model=THINKING)
+    choice = reply["choices"][0]
+    assert choice["finish_reason"] == "length"
+    assert choice["message"]["content"] == ""
+    assert len(choice["message"]["reasoning_content"].split()) == 12
+
+
+def test_effective_think_cap():
+    cap = serve_loop.effective_think_cap
+    assert cap(12000, 4096, 4) == 3072  # the defaults
+    assert cap(12000, 32768, 4) == 12000  # enough room: as set
+    assert cap(12000, 4, 4) == 0
+    assert cap(0, 4096, 4) == 0

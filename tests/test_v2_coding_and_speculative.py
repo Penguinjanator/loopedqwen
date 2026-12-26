@@ -302,6 +302,19 @@ def test_mtp_extraction_lora_merge_and_lossless_speculative_decoding(tmp_path: P
     assert cap_stats.think_capped is True
     assert capped_tokens[5:7] == end_seq
     assert len(capped_tokens) == 14
+
+    # The model closed </think> itself, but with something else after it: leave the answer alone
+    for pos in (0, 1, 3):
+        closed_tokens, closed_stats = mtp_speculative_generate(
+            model,
+            prompt,
+            num_passes=2,
+            max_tokens=18,
+            think_end_tokens=[ref_tokens[pos], 500],
+            think_cap=5,
+        )
+        assert closed_stats.think_capped is False
+        assert closed_tokens == ref_tokens
     model.unwrap_lora()
 
 
