@@ -436,15 +436,28 @@ def tournament_identity(ckpts: Dict[str, str], model_id: str, suites: Dict[str, 
     }
 
 
-def t2_is_finished(out_dir: Path, ckpt_dir: Path, *, trust_unrecorded: bool) -> bool:
-    """Whether the T=2 stage was completed with one of the checkpoints that are there now."""
-    current = {checkpoint_id(str(p)) for p in ckpt_dir.glob("ckpt_*.safetensors")}
+def tournament_checkpoints(ckpt_dir: Path) -> Dict[str, str]:
+    paths = {f"ckpt_{s}": ckpt_dir / f"ckpt_{s}.safetensors" for s in (200, 300, 400)}
+    return {name: str(p.resolve()) for name, p in paths.items() if p.exists()}
+
+
+def t2_is_finished(out_dir: Path, ckpt_dir: Path, model_id: str, *, trust_unrecorded: bool) -> bool:
+    """Whether the T=2 stage was completed with this model, and its tournament with the checkpoints of now."""
+    current = {name: checkpoint_id(path) for name, path in tournament_checkpoints(ckpt_dir).items()}
+    tf = out_dir / "tournament_v31.json"
+    tournament = json.loads(tf.read_text()).get("identity") if tf.exists() else None
+    if tournament and tournament["checkpoints"] != current:
+        return False
     for name in ("mmlu_pro_500_v31_T2_cd025", "gpqa_diamond_full_v31_T2"):
         summary = summary_row(out_dir / f"{name}.jsonl")
         if summary is None:
             return False
         identity = summary.get("identity")
-        if not (identity["checkpoint"] in current and identity["grading"] == GRADING if identity else trust_unrecorded):
+        if identity is None:
+            if not trust_unrecorded:
+                return False
+        elif (identity["checkpoint"] not in current.values()
+              or (identity["model"], identity["grading"]) != (model_id, GRADING)):
             return False
     return True
 
@@ -466,14 +479,8 @@ def run_worker_t2(
     load_general_plugins()
     assert "LoopedQwen3_5ForCausalLM" in ModelRegistry.get_supported_archs()
 
-    ckpts = {
-        "ckpt_200": str((ckpt_dir / "ckpt_200.safetensors").resolve()),
-    }
-    for s in (300, 400):
-        p = ckpt_dir / f"ckpt_{s}.safetensors"
-        if p.exists():
-            ckpts[f"ckpt_{s}"] = str(p.resolve())
-    assert Path(ckpts["ckpt_200"]).exists(), f"Missing ckpt_200 at {ckpts['ckpt_200']}"
+    ckpts = tournament_checkpoints(ckpt_dir)
+    assert "ckpt_200" in ckpts, f"Missing ckpt_200 in {ckpt_dir}"
 
     cap_tokens = CAP_TOKENS
     max_model_len = 28672
@@ -809,7 +816,7 @@ def main() -> None:
         return
 
     for T in (2, 3, 4):
-        if T == 2 and t2_is_finished(out_dir, ckpt_dir, trust_unrecorded=args.trust_unrecorded):
+        if T == 2 and t2_is_finished(out_dir, ckpt_dir, args.model, trust_unrecorded=args.trust_unrecorded):
             print("[skip] Worker T=2 already 100% completed; jumping directly to T=3/4!", flush=True)
             continue
         env = os.environ.copy()

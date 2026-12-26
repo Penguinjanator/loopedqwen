@@ -210,10 +210,16 @@ def test_v31_pipeline_starts_again_with_another_checkpoint(v31, tmp_path, ckpt):
 
 
 def test_v31_stage_counts_as_done_for_the_current_checkpoint_only(v31, tmp_path, ckpt):
-    done = lambda: v31.module.t2_is_finished(tmp_path, ckpt.parent, trust_unrecorded=False)
+    done = lambda model="Qwen/x": v31.module.t2_is_finished(tmp_path, ckpt.parent, model, trust_unrecorded=False)
     assert not done()
     v31()
-    assert done()
+    assert done() and not done("Qwen/y")
+    later = ckpt.with_name("ckpt_400.safetensors")
+    later.write_text("1")
+    assert not done(), "the new checkpoint never took part in the tournament"
+    v31()
+    assert done() and "ckpt_400" in json.loads((tmp_path / "tournament_v31.json").read_text())["checkpoints"]
+    later.unlink()
     ckpt.write_text("9")
     assert not done()
 
