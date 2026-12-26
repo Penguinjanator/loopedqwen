@@ -81,7 +81,7 @@ def main() -> None:
     chat_enc = _load_qwen4_chat_encoder(model_snap, tok)
 
     src = Path(args.traces_jsonl)
-    raw_items = [json.loads(ln) for ln in src.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    raw_items = [json.loads(ln) for ln in src.read_text(encoding="utf-8").split("\n") if ln.strip()]
     rng = random.Random(args.seed)
     if args.honor_row_split and any(r.get("split") in ("sup", "ret", "val") for r in raw_items):
         selected = list(raw_items)

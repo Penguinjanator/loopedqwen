@@ -244,7 +244,7 @@ src = Path('data/v3_bugopt/sft_train_4k.jsonl')
 dst = Path('data/v3_bugopt/sft_train_4k_curated.jsonl')
 kept = []
 dropped_short_think = 0
-for ln in src.read_text().splitlines():
+for ln in src.read_text().split('\\n'):
     if not ln.strip():
         continue
     r = json.loads(ln)

@@ -270,7 +270,7 @@ from pathlib import Path
 src = Path('data/v3_bugopt/sft_train_4k.jsonl')
 dst = Path('data/v3_bugopt/sft_train_4k_curated.jsonl')
 kept = []
-for ln in src.read_text().splitlines():
+for ln in src.read_text().split('\\n'):
     if not ln.strip(): continue
     r = json.loads(ln)
     is_dir = bool(r.get('is_direct')) or not bool(r.get('reasoning'))

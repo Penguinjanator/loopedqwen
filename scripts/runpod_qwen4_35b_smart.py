@@ -643,7 +643,7 @@ from scripts.verify_zero_contamination import build_eval_index, check_text_conta
 _, eh, g2s, dhf = build_eval_index(Path('runs/qwen4_35b_v41/eval_6arm/_bench_cache'))
 p = Path('data/qwen4_35b_traces/sft_v22_hard_merged.jsonl')
 kept, dropped = [], 0
-for ln in p.read_text(encoding='utf-8').splitlines():
+for ln in p.read_text(encoding='utf-8').split('\\n'):
     if not ln.strip(): continue
     r = json.loads(ln)
     bad, _ = check_text_contaminated(r.get('prompt',''), (r.get('reasoning','') + '\\n' + r.get('answer','')), eh, g2s, dhf)
@@ -664,7 +664,7 @@ p = hf_hub_download(repo_id='{args.hf_staging_repo}', filename='{args.hf_data_pr
 dst = Path('data/qwen4_35b_traces/sft_verified_qwen4_35b.jsonl')
 dst.parent.mkdir(parents=True, exist_ok=True)
 shutil.copy2(p, dst)
-n = sum(1 for ln in dst.read_text().splitlines() if ln.strip())
+n = sum(1 for ln in dst.read_text().split('\\n') if ln.strip())
 print(f'[restore-traces] Restored {{n}} verified Qwen4-35B traces!')
 assert n >= 400, f'Expected >=400 verified traces, got {{n}}'
 "
@@ -700,7 +700,7 @@ from scripts.verify_zero_contamination import build_eval_index, check_text_conta
 _, eh, g2s, dhf = build_eval_index(Path('runs/qwen4_35b_v41/eval_6arm/_bench_cache'))
 p = Path('data/qwen4_35b_traces/sft_verified_qwen4_35b.jsonl')
 kept, dropped = [], 0
-for ln in p.read_text().splitlines():
+for ln in p.read_text().split('\\n'):
     if not ln.strip(): continue
     r = json.loads(ln)
     bad, _ = check_text_contaminated(r.get('prompt',''), (r.get('reasoning','') + '\\n' + r.get('answer','')), eh, g2s, dhf)

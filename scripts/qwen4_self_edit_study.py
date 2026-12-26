@@ -454,8 +454,8 @@ def build_frozen_splits(
 
     t6_path = _hf_dl("livecodebench/code_generation_lite", "test6.jsonl", cache_dir)
     t5_path = _hf_dl("livecodebench/code_generation_lite", "test5.jsonl", cache_dir)
-    lcb6_all = [json.loads(l) for l in t6_path.read_text(encoding="utf-8").splitlines() if l.strip()]
-    lcb5_all = [json.loads(l) for l in t5_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    lcb6_all = [json.loads(l) for l in t6_path.read_text(encoding="utf-8").split("\n") if l.strip()]
+    lcb5_all = [json.loads(l) for l in t5_path.read_text(encoding="utf-8").split("\n") if l.strip()]
 
     # Exact `lcb_60` construction matching `vllm_eval_v4_six_arm.py` (`seed = 42`)
     rng42 = random.Random(42)
@@ -540,7 +540,7 @@ def build_frozen_splits(
 
     forbidden_texts = [_raw_cluster_text(c) for c in final_clusters]
     if sft_jsonl and sft_jsonl.is_file():
-        for line in sft_jsonl.read_text(encoding="utf-8").splitlines():
+        for line in sft_jsonl.read_text(encoding="utf-8").split("\n"):
             if not line.strip():
                 continue
             row = json.loads(line)

@@ -357,7 +357,7 @@ def merge_hard_with_existing(
 ) -> Dict[str, Any]:
     """Merge hard-frontier traces with existing verified traces and assign deterministic `split` (`sup`|`ret`|`val`)."""
     rng = random.Random(seed)
-    raw_hard = [json.loads(ln) for ln in hard_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    raw_hard = [json.loads(ln) for ln in hard_jsonl.read_text(encoding="utf-8").split("\n") if ln.strip()]
 
     # Filter out trivial 3/3 (<1200 char) traces while keeping 100% of frontier (k_passed < k_total) + >=1200 char traces
     hard_math: List[dict] = []
@@ -382,7 +382,7 @@ def merge_hard_with_existing(
     ext_direct: List[dict] = []
     ext_tool_bug: List[dict] = []
     if existing_jsonl.exists():
-        for ln in existing_jsonl.read_text(encoding="utf-8").splitlines():
+        for ln in existing_jsonl.read_text(encoding="utf-8").split("\n"):
             if not ln.strip():
                 continue
             r = json.loads(ln)
@@ -508,7 +508,7 @@ def main() -> None:
 
     done_ids: Set[str] = set()
     if out_path.exists():
-        for ln in out_path.read_text(encoding="utf-8").splitlines():
+        for ln in out_path.read_text(encoding="utf-8").split("\n"):
             if ln.strip():
                 done_ids.add(str(json.loads(ln).get("id")))
         print(f"[hard_frontier] Resuming with {len(done_ids)} existing verified rows in {out_path}", flush=True)

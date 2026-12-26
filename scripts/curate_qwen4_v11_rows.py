@@ -284,7 +284,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=20261205)
     args = ap.parse_args()
 
-    raw_rows = [json.loads(line) for line in args.in_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    raw_rows = [json.loads(line) for line in args.in_jsonl.read_text(encoding="utf-8").split("\n") if line.strip()]
     eval_texts: List[str] = []
     for jp in (args.eval_texts_json, args.extra_eval_json):
         if jp and jp.is_file():

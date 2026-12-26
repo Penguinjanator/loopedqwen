@@ -313,10 +313,10 @@ def merge_and_upload(
     seed: int = 42,
 ) -> None:
     base_path = out_dir / "sft_train.jsonl"
-    base_rows = [json.loads(ln) for ln in base_path.read_text().splitlines() if ln.strip()] if base_path.exists() else []
+    base_rows = [json.loads(ln) for ln in base_path.read_text().split("\n") if ln.strip()] if base_path.exists() else []
     # Strip any older direct_distilled rows on re-merge so merge is idempotent
     base_rows = [r for r in base_rows if r.get("task") != "v3_direct_code"]
-    direct_rows = [json.loads(ln) for ln in direct_path.read_text().splitlines() if ln.strip()] if direct_path.exists() else []
+    direct_rows = [json.loads(ln) for ln in direct_path.read_text().split("\n") if ln.strip()] if direct_path.exists() else []
 
     seen: Set[str] = set()
     merged: List[dict] = []
@@ -420,7 +420,7 @@ def main() -> None:
     # 1. Build or reuse unit-tested RLVR + Direct problem pool
     pool_path = out_dir / "rlvr_pool.jsonl"
     if pool_path.exists() and pool_path.stat().st_size > 10_000:
-        pool = [json.loads(ln) for ln in pool_path.read_text().splitlines() if ln.strip()]
+        pool = [json.loads(ln) for ln in pool_path.read_text().split("\n") if ln.strip()]
         print(f"[pool] Reusing {len(pool)} problems from {pool_path}", flush=True)
     else:
         pool = load_unit_tested_pool(cache_dir, dedup, max_pool=args.max_pool, seed=args.seed, hf_token=hf_token)
@@ -433,7 +433,7 @@ def main() -> None:
     direct_path = out_dir / "direct_distilled.jsonl"
     done_ids: Set[str] = set()
     if direct_path.exists():
-        for ln in direct_path.read_text().splitlines():
+        for ln in direct_path.read_text().split("\n"):
             if ln.strip():
                 try:
                     done_ids.add(json.loads(ln).get("problem_id", ""))
