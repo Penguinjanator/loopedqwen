@@ -46,6 +46,10 @@ def read_gh_token() -> str:
         return ""
 
 
+class RunPodUnreachable(RuntimeError):
+    """No usable reply came back: the request may or may not have been carried out."""
+
+
 def _failure_text(exc: Exception) -> str:
     """Describe a failed curl call without its command line, which holds the API key and tokens."""
     if isinstance(exc, subprocess.TimeoutExpired):
@@ -55,12 +59,13 @@ def _failure_text(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
-def gql(api_key: str, query: str, variables: dict | None = None) -> dict:
+def gql(api_key: str, query: str, variables: dict | None = None, *, attempts: int = 5) -> dict:
+    """Send one GraphQL request. Use attempts=1 for a request that must not be sent twice."""
     payload = {"query": query}
     if variables is not None:
         payload["variables"] = variables
     last_err = ""
-    for attempt in range(5):
+    for attempt in range(attempts):
         try:
             out = subprocess.check_output(
                 [
@@ -81,8 +86,9 @@ def gql(api_key: str, query: str, variables: dict | None = None) -> dict:
             raise
         except Exception as exc:
             last_err = _failure_text(exc)
-            time.sleep(2 * (attempt + 1))
-    raise RuntimeError(f"RunPod GraphQL unreachable after 5 IPv4 retries: {last_err}")
+            if attempt + 1 < attempts:
+                time.sleep(2 * (attempt + 1))
+    raise RunPodUnreachable(f"RunPod GraphQL unreachable after {attempts} IPv4 tries: {last_err}")
 
 
 def create_pod(api_key: str, *, gpu_type: str, image: str, cloud_type: str, hf_token: str, gh_token: str, ssh_pub: str) -> str:
@@ -117,7 +123,9 @@ def create_pod(api_key: str, *, gpu_type: str, image: str, cloud_type: str, hf_t
             "env": env,
         }
     }
-    res = gql(api_key, mutation, variables)["podFindAndDeployOnDemand"]
+    from runpod_lifecycle import create_pod_once  # imports this module
+
+    res = create_pod_once(api_key, mutation, variables)
     print(f"[runpod] Created pod {res['id']} ({res['name']}) image={res['imageName']}", flush=True)
     return res["id"]
 

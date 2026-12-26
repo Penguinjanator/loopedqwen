@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from runpod_lifecycle import create_pod_once
 from runpod_v3_smoke import (
     gql,
     read_gh_token,
@@ -80,7 +81,7 @@ def create_train_pod(
             "env": env,
         }
     }
-    res = gql(api_key, mutation, variables)["podFindAndDeployOnDemand"]
+    res = create_pod_once(api_key, mutation, variables)
     print(f"[runpod] Created pod {res['id']} ({res['name']}) image={res['imageName']}", flush=True)
     return res["id"]
 

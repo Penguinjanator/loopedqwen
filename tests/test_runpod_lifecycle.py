@@ -173,5 +173,72 @@ class GqlErrorTextTest(LauncherCase):
         self.assertNotIn(HF_TOKEN, str(ctx.exception))
 
 
+def _create(module: str, **extra):
+    """Call a launcher's own pod-creation function; return the pod id."""
+    mod = importlib.import_module(module)
+    names = ("create_pod", "create_train_pod", "create_qwen4_pod", "create_h200_pod")
+    func = next(getattr(mod, n) for n in names if getattr(getattr(mod, n, None), "__module__", "") == module)
+    got = func(
+        API_KEY, gpu_type="NVIDIA H200", image="img", cloud_type="SECURE",
+        hf_token=HF_TOKEN, gh_token="", ssh_pub="ssh-ed25519 AAAA", **extra,
+    )
+    return got[0] if isinstance(got, tuple) else got
+
+
+CREATORS = (
+    ("runpod_v3_smoke", {}),
+    ("runpod_v3_train", {}),
+    ("runpod_qwen4_35b_smart", {"pod_name": "q4"}),
+    ("runpod_qwen4_zero_train_suite", {"pod_name": "zero"}),
+)
+
+
+class LostCreateReplyTest(LauncherCase):
+    def _each(self):
+        for module, extra in CREATORS:
+            self.cloud.pods.clear()
+            self.cloud.created.clear()
+            with self.subTest(module), contextlib.redirect_stdout(io.StringIO()):
+                yield module, extra
+
+    def test_pod_whose_creation_reply_was_lost_is_adopted_not_doubled(self) -> None:
+        for fault in ("lost", "html"):
+            for module, extra in self._each():
+                self.cloud.create_faults = [fault]
+                pod_id = _create(module, **extra)
+                self.assertEqual(self.cloud.created, [pod_id])
+                self.assertEqual(list(self.cloud.pods), [pod_id])
+
+    def test_request_that_never_arrived_is_sent_again(self) -> None:
+        for module, extra in self._each():
+            self.cloud.create_faults = ["unreachable"]
+            pod_id = _create(module, **extra)
+            self.assertEqual(self.cloud.created, [pod_id])
+
+    def test_unknown_outcome_is_loud_and_stops_the_search_for_other_gpus(self) -> None:
+        def cut_the_line(cloud: FakeCloud) -> None:
+            cloud.offline = True
+
+        self.cloud.create_faults = ["lost"]
+        self.cloud.on_sleep = cut_the_line
+        ended, _ = self.launch("runpod_v41_smart", "--local-out", str(self.tmp / "out"))
+        self.assertEqual(type(ended).__name__, "PodCreateUnknown")
+        self.assertIn("may be running and billing", str(ended))
+        self.assertEqual(len(self.cloud.created), 1)
+
+    def test_every_pod_gets_its_own_name_and_relaunch_clean_still_finds_it(self) -> None:
+        with contextlib.redirect_stdout(io.StringIO()):
+            ids = [_create("runpod_qwen4_35b_smart", pod_name="q4-eval") for _ in range(2)]
+        self.assertEqual(len({p["name"] for p in self.cloud.pods.values()}), 2)
+        self.cloud.pods["other"] = {"id": "other", "name": "q4-eval-2-r00000000-1"}
+        self.cloud.create_faults = ["interrupt"]
+        _, out = self.launch(
+            "runpod_qwen4_35b_smart", "--relaunch-clean", "--pod-name", "q4-eval", "--local-out", str(self.tmp / "out")
+        )
+        for pod_id in ids:
+            self.assertIn(f"[relaunch-clean] Terminating stray {pod_id} ", out)
+        self.assertIn("other", self.cloud.pods)
+
+
 if __name__ == "__main__":
     unittest.main()

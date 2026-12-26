@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NEXT_ROOT = Path("/Volumes/Mover/model-work/loopedqwen-next")
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from runpod_lifecycle import PodCreateUnknown, create_pod_once
 from runpod_v3_eval import scp_from, scp_to
 from runpod_v3_smoke import (
     gql,
@@ -100,7 +101,7 @@ def create_h200_pod(
             "env": env,
         }
     }
-    res = gql(api_key, mutation, variables)["podFindAndDeployOnDemand"]
+    res = create_pod_once(api_key, mutation, variables)
     cost_hr = float(res.get("costPerHr") or 3.99)
     print(
         f"[{now_jst_str()}] Deployed pod {res['id']} ({res['name']}) gpu={gpu_type} ({cloud_type}) @ ${cost_hr:.2f}/h",
@@ -611,6 +612,8 @@ def main() -> None:
                         volume_gb=args.volume_gb,
                     )
                     pod_id = cand_id  # Immediately bind `pod_id` so KeyboardInterrupt/BaseException always cleans up!
+                except PodCreateUnknown:
+                    raise
                 except Exception as exc:
                     print(f"[{now_jst_str()}] {gpu_type} ({cloud_type}) unavailable: {str(exc)[:140]}", flush=True)
                     continue

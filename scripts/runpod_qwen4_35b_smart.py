@@ -36,6 +36,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from runpod_lifecycle import base_pod_name, create_pod_once
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -92,7 +93,7 @@ def create_qwen4_pod(
             "env": env,
         }
     }
-    res = gql(api_key, mutation, variables)["podFindAndDeployOnDemand"]
+    res = create_pod_once(api_key, mutation, variables)
     print(f"[runpod-q4] Created pod {res['id']} ({res['name']}) gpu={gpu_type} ({cloud_type})", flush=True)
     return res["id"]
 
@@ -157,7 +158,7 @@ def main() -> None:
         assert "eval" in args.pod_name and "loop-v4" not in args.pod_name, f"Refusing --relaunch-clean on {args.pod_name}"
         pods = gql(api_key, "query { myself { pods { id name desiredStatus } } }")["myself"]["pods"]
         for p in pods:
-            if p.get("name") == args.pod_name:
+            if base_pod_name(p.get("name") or "") == args.pod_name:
                 print(f"[relaunch-clean] Terminating stray {p['id']} ({p['name']})...", flush=True)
                 try:
                     terminate_pod(api_key, p["id"])
