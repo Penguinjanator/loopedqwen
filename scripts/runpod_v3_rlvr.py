@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runpod_lifecycle import PodGuard
+from runpod_lifecycle import JobWatch, PodGuard, exit_trap
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -116,6 +116,16 @@ def main() -> None:
 
         max_secs = int(args.max_hours * 3600)
         mtp_only_flag = "1" if args.mtp_only else "0"
+        end_of_job = exit_trap(
+            "rlvr",
+            label="rlvr-pod",
+            hf_repo=args.hf_repo,
+            uploads=[
+                ("runs/v3_bugopt/stage2_rlvr", "v3_runs/stage2_rlvr", None),
+                ("runs/v3_bugopt/drafter_final", "v3_runs/drafter_final", None),
+            ],
+            log_dest="v3_runs/drafter_final/mtp_pod.log" if args.mtp_only else "v3_runs/stage2_rlvr/rlvr_pod.log",
+        )
         remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
 if [ -f /etc/rp_environment ]; then set -a; source /etc/rp_environment; set +a; fi
@@ -126,46 +136,7 @@ if [ -r /proc/1/environ ]; then
   eval "$(tr '\\0' '\\n' < /proc/1/environ | grep -E '^(GITHUB_TOKEN|HF_TOKEN|RUNPOD_API_KEY|RUNPOD_POD_ID)=' | sed 's/^/export /')" || true
 fi
 
-self_terminate() {{
-  local ec=$?
-  echo "$ec" > /workspace/rlvr.rc
-  echo "[rlvr-pod] Exiting ($ec). Uploading final artifacts & self-terminating pod ${{RUNPOD_POD_ID:-unknown}}..."
-  python3 -c "
-import os, json, urllib.request
-from pathlib import Path
-try:
-    from huggingface_hub import HfApi
-    api = HfApi()
-    for sub, pfx in (('runs/v3_bugopt/stage2_rlvr', 'v3_runs/stage2_rlvr'), ('runs/v3_bugopt/drafter_final', 'v3_runs/drafter_final')):
-        d = Path('/workspace/loopedqwen') / sub
-        if d.exists():
-            for p in d.glob('*'):
-                if p.is_file() and not p.name.startswith('_'):
-                    api.upload_file(path_or_fileobj=str(p), path_in_repo=f'{{pfx}}/{{p.name}}', repo_id='{args.hf_repo}')
-    lp = Path('/workspace/rlvr.log')
-    if lp.exists():
-        log_dest = 'v3_runs/drafter_final/mtp_pod.log' if '{mtp_only_flag}' == '1' else 'v3_runs/stage2_rlvr/rlvr_pod.log'
-        api.upload_file(path_or_fileobj=str(lp), path_in_repo=log_dest, repo_id='{args.hf_repo}')
-except Exception as e:
-    print('upload warn:', e)
-key = os.environ.get('RUNPOD_API_KEY', '')
-pid = os.environ.get('RUNPOD_POD_ID', '')
-if key and pid:
-    req = urllib.request.Request(
-        f'https://api.runpod.io/graphql?api_key={{key}}',
-        data=json.dumps({{'query': 'mutation(\\$id: String!) {{ podTerminate(input: {{podId: \\$id}}) }}', 'variables': {{'id': pid}}}}).encode(),
-        headers={{'Content-Type': 'application/json', 'User-Agent': 'v3-rlvr-self-terminate'}},
-    )
-    try:
-        urllib.request.urlopen(req, timeout=20).read()
-        print('[rlvr-pod] Self-terminated pod', pid)
-    except Exception as e:
-        print('[rlvr-pod] Self-terminate error:', e)
-" || true
-}}
-trap 'exit 143' TERM INT
-trap self_terminate EXIT
-
+{end_of_job}
 REPO_URL="https://x-access-token:${{GITHUB_TOKEN}}@github.com/jasontitus/loopedqwen.git"
 rm -rf /workspace/loopedqwen
 git clone --branch feat/v3-bugopt --single-branch "$REPO_URL" /workspace/loopedqwen
@@ -252,13 +223,11 @@ echo "================ ALL STAGE 2 RLVR + STAGE 3 MTP COMPLETE ================"
         assert ssh_run(host, port, wrapper, timeout_s=60) == 0, "Failed launching remote run_rlvr.sh"
         print(f"[rlvr] Detached RLVR+MTP job started on pod {pod_id} (cap={args.max_hours}h)!", flush=True)
 
-        deadline = t_start + max_secs + 180
-        while time.time() < deadline:
-            time.sleep(45)
+        watch = JobWatch(pods, pod_id, host, port, job="rlvr", max_secs=max_secs)
+        for _ in watch.polls(45):
             if not pod_is_alive(api_key, pod_id):
-                print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} self-terminated cleanly!", flush=True)
-                pods.forget(pod_id)
-                rc = 0
+                print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} no longer exists.", flush=True)
+                rc = watch.gone()
                 break
             try:
                 out = subprocess.check_output(
@@ -266,7 +235,7 @@ echo "================ ALL STAGE 2 RLVR + STAGE 3 MTP COMPLETE ================"
                         "ssh", "-4", "-i", str(Path.home() / ".ssh/id_ed25519"), "-p", str(port),
                         "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                         "-o", "ConnectTimeout=15", f"root@{host}",
-                        "if [ -f /workspace/rlvr.rc ]; then echo DONE:$(cat /workspace/rlvr.rc); fi; tail -n 4 /workspace/rlvr.log 2>/dev/null || true",
+                        watch.command + "tail -n 4 /workspace/rlvr.log 2>/dev/null || true",
                     ],
                     text=True,
                     timeout=30,
@@ -275,11 +244,8 @@ echo "================ ALL STAGE 2 RLVR + STAGE 3 MTP COMPLETE ================"
                 print(f"[poll {(time.time()-t_start)/60:.1f}m] SSH retry ({exc})", flush=True)
                 continue
             lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-            done_rc = None
-            for ln in lines:
-                if ln.startswith("DONE:"):
-                    done_rc = int(ln.split(":", 1)[1].strip())
-            tail = " | ".join(ln for ln in lines if not ln.startswith("DONE:"))[-260:]
+            done_rc = watch.read(out)
+            tail = " | ".join(ln for ln in lines if not ln.startswith(("DONE:", "UPLOAD_FAILED:")))[-260:]
             print(f"[poll {(time.time()-t_start)/60:.1f}m] {tail}", flush=True)
             if done_rc is not None:
                 rc = done_rc

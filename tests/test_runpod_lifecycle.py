@@ -754,5 +754,14 @@ class AttachTest(RemoteJobCase):
         self.assertRegex(out, r"\[CRITICAL\] .*podA.*still running")
 
 
+class RlvrEndOfJobTest(EndOfJobChecks, RemoteJobCase):
+    module = "runpod_v3_rlvr"
+    results = {
+        "runs/v3_bugopt/stage2_rlvr/ckpt_final.safetensors": "v3_runs/stage2_rlvr/ckpt_final.safetensors",
+        "runs/v3_bugopt/drafter_final/model-mtp.safetensors": "v3_runs/drafter_final/model-mtp.safetensors",
+    }
+    log = "v3_runs/stage2_rlvr/rlvr_pod.log"
+
+
 if __name__ == "__main__":
     unittest.main()
