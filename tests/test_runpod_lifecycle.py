@@ -339,5 +339,48 @@ class V4OrphanTest(OrphanPodCase):
         self.check_no_orphans("runpod_v4_open_channel")
 
 
+class GridOrphanTest(OrphanPodCase):
+    def _fail_setup_of(self, passes_seen: list, fault: BaseException):
+        """ssh side of a grid pod: the setup step of the pod that comes next raises `fault`."""
+
+        def on_ssh(cloud, cmd):
+            if "uv venv" in cmd and len(cloud.created) == passes_seen[0]:
+                raise fault
+            if "[smoke T=2]" in cmd:
+                return 0, "[smoke T=2] ok"
+            if ">>>|<<<" in cmd:  # the monitoring loop: loop_T23 is done
+                return 0, "DONE:0"
+            return 0, ""
+
+        return on_ssh
+
+    def test_no_orphans(self) -> None:
+        self.check_no_orphans("runpod_vllm_grid")
+
+    def test_setup_timeout_or_ctrl_c_terminates_the_pod(self) -> None:
+        for fault in (subprocess.TimeoutExpired("ssh", 300), KeyboardInterrupt()):
+            with self.subTest(type(fault).__name__):
+                self.cloud.pods.clear()
+                self.cloud.created.clear()
+                self.cloud.on_ssh = self._fail_setup_of([1], fault)
+                ended, _ = self.launch("runpod_vllm_grid", "--local-out", str(self.tmp / "out"))
+                self.assertIs(ended, fault)
+                self.assertEqual(self.cloud.pods, {})
+
+    def test_second_pod_is_gone_before_the_first_one_is_monitored(self) -> None:
+        on_ssh = self._fail_setup_of([2], subprocess.TimeoutExpired("ssh", 300))
+        seen = []
+
+        def spy(cloud, cmd):
+            if ">>>|<<<" in cmd:
+                seen.append(sorted(cloud.pods))
+            return on_ssh(cloud, cmd)
+
+        self.cloud.on_ssh = spy
+        self.launch("runpod_vllm_grid", "--local-out", str(self.tmp / "out"))
+        self.assertEqual(seen, [["pod1"]])
+        self.assertEqual(self.cloud.pods, {})
+
+
 if __name__ == "__main__":
     unittest.main()

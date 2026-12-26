@@ -10,7 +10,7 @@
    and `T=2/3` run concurrently (~2x faster wall-clock at identical GPU-hour cost).
 4. Each pod uploads per-suite JSONLs to HF immediately after each benchmark and
    unconditionally self-terminates via dual kill-switches (`trap self_terminate EXIT`
-   + local `finally:` `terminate_pod`).
+   + local `finally:` `PodGuard`).
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from runpod_lifecycle import PodGuard
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -29,7 +30,6 @@ from runpod_v3_smoke import (
     read_hf_token,
     read_runpod_key,
     ssh_run,
-    terminate_pod,
     wait_for_ssh,
 )
 from runpod_v3_train import create_train_pod, pod_is_alive
@@ -63,8 +63,21 @@ def ssh_capture(host: str, port: int, cmd: str, timeout_s: int = 25) -> str:
     )
 
 
-def boot_and_launch_worker(
+def boot_and_launch_worker(*, pods: PodGuard, **kwargs) -> Tuple[str, str, int]:
+    """Boot a pod and start its job; on any failure, Ctrl-C included, no new pod is left behind."""
+    in_use = list(pods.pods)
+    try:
+        worker = _boot_and_launch_worker(pods=pods, **kwargs)
+    except BaseException:
+        pods.tidy(*in_use)
+        raise
+    pods.tidy(*in_use, worker[0])
+    return worker
+
+
+def _boot_and_launch_worker(
     *,
+    pods: PodGuard,
     label: str,
     passes: str,
     skip_standalone_smoke: bool,
@@ -106,6 +119,7 @@ def boot_and_launch_worker(
                 continue
             raise
 
+        pods.add(cand_id)
         print(f"[{label}] Waiting for fast SSH on {cand_id} ({gpu_type}, {cloud_type})...", flush=True)
         try:
             cand_host, cand_port = wait_for_ssh(api_key, cand_id, timeout_s=150)
@@ -124,13 +138,10 @@ def boot_and_launch_worker(
             if ok:
                 pod_id, host, port = cand_id, cand_host, cand_port
                 break
-            terminate_pod(api_key, cand_id)
+            pods.terminate(cand_id)
         except Exception as exc:
             print(f"[{label}] Fast boot/preflight failed on {cand_id} ({exc}); terminating immediately...", flush=True)
-            try:
-                terminate_pod(api_key, cand_id)
-            except Exception:
-                pass
+            pods.terminate(cand_id)
 
     if not pod_id:
         raise RuntimeError(f"[{label}] No healthy H200/H100 GPU booted within 150s")
@@ -162,7 +173,6 @@ export PYTHONPATH="/workspace/loopedqwen/vllm_looped_qwen38:/workspace/loopedqwe
 mkdir -p /workspace/loopedqwen/data/public_benchmarks /workspace/loopedqwen/runs/v3_bugopt/eval_ckpt
 """
     if ssh_run(host, port, prep_cmd, timeout_s=300) != 0:
-        terminate_pod(api_key, pod_id)
         raise RuntimeError(f"[{label}] Failed uv vllm setup on {pod_id}")
 
     for rel in (
@@ -174,7 +184,6 @@ mkdir -p /workspace/loopedqwen/data/public_benchmarks /workspace/loopedqwen/runs
         "data/public_benchmarks/test6.jsonl",
     ):
         if scp_to(host, port, rel, f"/workspace/loopedqwen/{rel}") != 0:
-            terminate_pod(api_key, pod_id)
             raise RuntimeError(f"[{label}] Failed scp of {rel}")
 
     max_secs = max_mins * 60
@@ -252,7 +261,6 @@ mv runs/v3_bugopt/eval_ckpt/{ckpt_hf_prefix}/* runs/v3_bugopt/eval_ckpt/
         f"sleep 2 && ps aux | grep run_vllm_grid.sh | grep -v grep\n"
     )
     if ssh_run(host, port, wrapper, timeout_s=45) != 0:
-        terminate_pod(api_key, pod_id)
         raise RuntimeError(f"[{label}] Failed launching detached job on {pod_id}")
 
     print(f"[{label}] Detached worker active on pod {pod_id} (passes={passes}, cap={max_mins}m)!", flush=True)
@@ -281,10 +289,12 @@ def main() -> None:
     active_pods: Dict[str, Tuple[str, str, int]] = {}
     pod_rcs: Dict[str, int] = {}
     t0 = time.time()
+    pods = PodGuard(api_key)
 
     try:
         if args.only_base_t1:
             pid_a, host_a, port_a = boot_and_launch_worker(
+                pods=pods,
                 label="base_T1",
                 passes="1",
                 skip_standalone_smoke=True,
@@ -303,6 +313,7 @@ def main() -> None:
             # 1. Boot Pod B (Looped T=2,3) FIRST so we validate the T=2 smoke gate in ~3m before launching T=1!
             passes_b = "2,3,1" if args.sequential else "2,3"
             pid_b, host_b, port_b = boot_and_launch_worker(
+                pods=pods,
                 label="loop_T23",
                 passes=passes_b,
                 skip_standalone_smoke=False,
@@ -361,6 +372,7 @@ def main() -> None:
             if not args.sequential:
                 try:
                     pid_a, host_a, port_a = boot_and_launch_worker(
+                        pods=pods,
                         label="base_T1",
                         passes="1",
                         skip_standalone_smoke=True,
@@ -386,6 +398,7 @@ def main() -> None:
                 if not pod_alive_safe(api_key, pid):
                     print(f"[poll {(time.time()-t0)/60:.1f}m] [{lbl}] Pod {pid} self-terminated cleanly!", flush=True)
                     pod_rcs.setdefault(lbl, 0)
+                    pods.forget(pid)
                     active_pods.pop(lbl, None)
                     continue
                 try:
@@ -407,15 +420,10 @@ def main() -> None:
                 print(f"[poll {(time.time()-t0)/60:.1f}m] [{lbl}] {tail}", flush=True)
                 if done_rc is not None:
                     pod_rcs[lbl] = done_rc
-                    terminate_pod(api_key, pid)
+                    pods.terminate(pid)
                     active_pods.pop(lbl, None)
     finally:
-        for lbl, (pid, _, _) in list(active_pods.items()):
-            if pid and pod_alive_safe(api_key, pid, retries=2):
-                try:
-                    terminate_pod(api_key, pid)
-                except Exception as exc:
-                    print(f"[CRITICAL] Failed terminating {lbl} ({pid}): {exc}", flush=True)
+        pods.close()
 
         # Verify 0 running pods on RunPod account
         try:
@@ -440,7 +448,7 @@ def main() -> None:
     import json
     print(json.dumps(board, indent=2), flush=True)
     bad = [k for k, v in pod_rcs.items() if v != 0]
-    sys.exit(1 if bad else 0)
+    sys.exit(pods.exit_code(1 if bad else 0))
 
 
 if __name__ == "__main__":
