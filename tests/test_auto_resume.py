@@ -13,11 +13,18 @@ sys.path[:0] = [str(ROOT), str(ROOT / "scripts"), str(ROOT / "tests")]
 
 import train_flash_loop
 import train_loop
+from looped_qwen38 import LoopConfig
 from test_flash_loop_invariants import init_tiny_model, make_tiny_flash_args
+from test_v2_coding_and_speculative import make_mini_qwen38
 
 
 class Interrupted(Exception):
     pass
+
+
+class FakeTokenizer:
+    def encode(self, *_a, **_k):
+        return [3]
 
 
 @pytest.fixture
@@ -117,3 +124,33 @@ def test_train_loop_refuses_before_it_loads_the_model(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", args)
     with pytest.raises(SystemExit, match="its arguments were not recorded"):
         train_loop.main()
+
+
+def test_train_loop_continues_as_if_never_interrupted(monkeypatch, tmp_path):
+    """The optimizer's moments used to start at zero again after every restart."""
+    monkeypatch.setattr("mlx_lm.load", lambda _p: (make_mini_qwen38(quantize_8bit=False, seed=5), FakeTokenizer()))
+    monkeypatch.setattr(train_loop, "LoopConfig", lambda **k: LoopConfig(core_start=4, core_end=8, **k))
+    monkeypatch.setattr(train_loop, "encode_supervised", lambda *_a, **_k: (mx.arange(2, 14)[None], 4))
+
+    def train(out, stop_at=None):
+        def lr_at(step, *a, **k):
+            if step == stop_at:
+                raise Interrupted
+            return real_lr_at(step, *a, **k)
+
+        monkeypatch.setattr(train_loop, "lr_at", lr_at)
+        monkeypatch.setattr(sys, "argv", [
+            "train", "--out", str(out), "--auto-resume", "--steps", "12", "--grad-accum", "1", "--ret-frac", "0",
+            "--lam-mtp", "0", "--lam-kl", "0", "--mixer-rank", "4", "--lora-rank", "2", "--coda-lora-rank", "2",
+            "--coda-lora-layers", "4", "--max-train-passes", "2", "--delta-chunk-size", "0", "--memory-limit-gb", "0",
+            "--n-coding", "20", "--n-per-latent-task", "4", "--cot-ret", ""])
+        train_loop.main()
+        return mx.load(str(out / "ckpt_12.safetensors"))
+
+    real_lr_at = train_loop.lr_at
+    through = train(tmp_path / "through")
+    with pytest.raises(Interrupted):
+        train(tmp_path / "stopped", stop_at=11)
+    resumed = train(tmp_path / "stopped")
+    assert through.keys() == resumed.keys()
+    assert [k for k in through if not mx.array_equal(through[k], resumed[k])] == []

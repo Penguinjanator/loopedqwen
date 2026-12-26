@@ -42,7 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
-from mlx.utils import tree_flatten, tree_unflatten
+from mlx.utils import tree_flatten
 
 from data.coding_tasks import (
     CODING_RETENTION_ITEMS,
@@ -701,6 +701,21 @@ def saved_run_state(out: Path, args: argparse.Namespace, training: Dict[str, obj
     return meta
 
 
+def restore_flat_adamw_state(opt: optim.Optimizer, sub: List[Tuple[str, mx.array]]) -> None:
+    """Restore `tree_flatten(opt.state)` entries into a flat dotted-key `AdamW`
+    without calling `tree_unflatten` (which splits `.` into nested dicts and sets
+    `opt._initialized = False`, silently resetting all `m`/`v` moments to zero).
+    """
+    for rk, rv in sub:
+        if rk in ("step", "learning_rate"):
+            opt.state[rk] = rv
+        elif "." in rk:
+            pkey, slot = rk.rsplit(".", 1)
+            entry = opt.state.get(pkey)
+            if isinstance(entry, dict):
+                entry[slot] = rv
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", default="models/Qwen3.8-27B-8bit")
@@ -956,7 +971,7 @@ def main():
             pfx = f"opt.{gname}."
             sub = [(k[len(pfx) :], v) for k, v in saved_arrays.items() if k.startswith(pfx)]
             if sub:
-                opt.state = tree_unflatten(sub)
+                restore_flat_adamw_state(opt, sub)
         mx.eval(model.trainable_parameters(), *[opt.state for _, keys, opt, _ in opt_groups if keys])
         if log_path.exists():
             kept = [

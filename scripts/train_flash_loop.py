@@ -57,6 +57,7 @@ from train_loop import (
     lr_at,
     pass_weights,
     sample_depth,
+    restore_flat_adamw_state,
     saved_run_state,
     training_args,
 )
@@ -241,21 +242,6 @@ def build_flash_step_loss(
 def _valid_flash_dflash_taps(model: LoopedQwen38Flash) -> Tuple[int, ...]:
     n_layers = len(model.layers)
     return tuple(l for l in model.cfg.dflash_tap_layers if 0 <= l < n_layers)
-
-
-def restore_flat_adamw_state(opt: optim.Optimizer, sub: List[Tuple[str, mx.array]]) -> None:
-    """Restore `tree_flatten(opt.state)` entries into a flat dotted-key `AdamW`
-    without calling `tree_unflatten` (which splits `.` into nested dicts and sets
-    `opt._initialized = False`, silently resetting all `m`/`v` moments to zero).
-    """
-    for rk, rv in sub:
-        if rk in ("step", "learning_rate"):
-            opt.state[rk] = rv
-        elif "." in rk:
-            pkey, slot = rk.rsplit(".", 1)
-            entry = opt.state.get(pkey)
-            if isinstance(entry, dict):
-                entry[slot] = rv
 
 
 def main():
