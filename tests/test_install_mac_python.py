@@ -117,12 +117,14 @@ def test_supported_python3_behind_an_old_one_is_found(mac):
     assert mac.install()[0] == "venv from python 3.11.9 arm64"
 
 
-def test_unsupported_venv_is_replaced_and_a_good_one_kept(mac):
+def test_unsupported_venv_is_moved_away_and_a_good_one_kept(mac):
     _python(mac.venv / "bin" / "python", "3.9.6")
     (mac.venv / "old").write_text("")
     _python(mac.bin / "python3", "3.12.1")
     assert mac.install()[0] == "venv from python 3.12.1 arm64"
     assert not (mac.venv / "old").exists()
+    # It is moved away, not deleted: someone can have added packages to it.
+    assert len(list(mac.venv.parent.glob("mlx-venv.old-*/old"))) == 1
 
     (mac.venv / "kept").write_text("")
     assert not any(line.startswith("venv from") for line in mac.install())

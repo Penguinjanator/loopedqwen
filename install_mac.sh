@@ -301,7 +301,13 @@ if [[ "$BACKEND" == "python" ]]; then
     export PATH="$HOME/.local/bin:$PATH"
   fi
   if ! python_fits_mlx "$MLX_VENV/bin/python"; then
-    rm -rf "$MLX_VENV"  # missing, broken, or made by an older installer from an unsupported python3
+    if [[ -e "$MLX_VENV" || -L "$MLX_VENV" ]]; then
+      # Broken, or made by an older installer from an unsupported python3. Not deleted: it can hold
+      # packages that were added by hand.
+      OLD_VENV="$MLX_VENV.old-$(date +%Y%m%d-%H%M%S)"
+      mv "$MLX_VENV" "$OLD_VENV"
+      echo "    The old environment has no usable arm64 Python 3.10+; moved it to $OLD_VENV"
+    fi
     MLX_PY="$(find_python3 python_fits_mlx || true)"
     if ! command -v uv >/dev/null 2>&1 && [[ -z "$MLX_PY" ]]; then
       echo "    No arm64 Python 3.10+ found; installing standalone uv, which brings its own..."
