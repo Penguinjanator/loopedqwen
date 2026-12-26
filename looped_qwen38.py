@@ -915,7 +915,7 @@ class LoopedQwen38(nn.Module):
             return mx.array(0.0, dtype=mx.float32)
 
         def _slice_ce(h_c: mx.array, t_c: mx.array) -> mx.array:
-            lg_c = self._project_logits(h_c)
+            lg_c = self._project_logits(h_c).astype(mx.float32)
             return nn.losses.cross_entropy(
                 lg_c.reshape(-1, lg_c.shape[-1]),
                 mx.stop_gradient(t_c).reshape(-1),
