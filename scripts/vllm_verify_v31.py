@@ -462,6 +462,14 @@ def t2_is_finished(out_dir: Path, ckpt_dir: Path, model_id: str, *, trust_unreco
     return True
 
 
+def try_upload(api: Any, path: Path, hf_repo: str, hf_out_prefix: str) -> None:
+    """An upload that fails must not end the evaluation: the file is on disk, and the pod uploads it again at its end."""
+    try:
+        api.upload_file(path_or_fileobj=str(path), path_in_repo=f"{hf_out_prefix}/{path.name}", repo_id=hf_repo)
+    except Exception as exc:
+        print(f"[hf warn] {path.name}: {exc}", flush=True)
+
+
 def run_worker_t2(
     *,
     model_id: str,
@@ -597,7 +605,7 @@ def run_worker_t2(
         tf.write_text(json.dumps(tourn_payload, indent=2) + "\n")
         print(f"\n>>> [TOURNAMENT WINNER] {winner}: {json.dumps(tourn_results[winner])} <<<\n", flush=True)
         if api is not None:
-            api.upload_file(path_or_fileobj=str(tf), path_in_repo=f"{hf_out_prefix}/tournament_v31.json", repo_id=hf_repo)
+            try_upload(api, tf, hf_repo, hf_out_prefix)
 
     # Stage B1: Full Unguided W* at T=2 (reusing all 284 Stage A rollouts of W*!)
     w_tag_a = f"{winner}_T2"
@@ -652,7 +660,7 @@ def run_worker_t2(
     he_dst = out_dir / "humaneval_plus_direct_v31_T2_cd025.jsonl"
     if copy_under_tag(he_src, he_dst, "v31_T2_cd025", trust_unrecorded=trust_unrecorded):
         if api is not None:
-            api.upload_file(path_or_fileobj=str(he_dst), path_in_repo=f"{hf_out_prefix}/{he_dst.name}", repo_id=hf_repo)
+            try_upload(api, he_dst, hf_repo, hf_out_prefix)
 
     think_t2_cd_suites = {
         "gpqa_gate50": stage_a_suites["gpqa_gate50"],
@@ -667,7 +675,7 @@ def run_worker_t2(
         s_dst = out_dir / f"{sub_sname}_v31_T2.jsonl"
         if copy_under_tag(s_src, s_dst, "v31_T2", trust_unrecorded=trust_unrecorded):
             if api is not None:
-                api.upload_file(path_or_fileobj=str(s_dst), path_in_repo=f"{hf_out_prefix}/{s_dst.name}", repo_id=hf_repo)
+                try_upload(api, s_dst, hf_repo, hf_out_prefix)
 
     llm.collective_rpc("set_loop_cd_omega", args=(0.25,))
     run_suite_group(
@@ -842,11 +850,7 @@ def main() -> None:
         board = aggregate_uncapped_scoreboard(out_dir)
         if args.hf_repo and os.environ.get("HF_TOKEN"):
             from huggingface_hub import HfApi
-            HfApi().upload_file(
-                path_or_fileobj=str(out_dir / "scoreboard_uncapped.json"),
-                path_in_repo=f"{args.hf_out_prefix}/scoreboard_uncapped.json",
-                repo_id=args.hf_repo,
-            )
+            try_upload(HfApi(), out_dir / "scoreboard_uncapped.json", args.hf_repo, args.hf_out_prefix)
 
     board = aggregate_uncapped_scoreboard(out_dir)
     print("\n================ V3.1 + LOOPCD + DEPTH (T=2,3,4) SCOREBOARD ================", flush=True)

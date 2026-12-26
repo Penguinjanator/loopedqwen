@@ -224,6 +224,53 @@ def test_v31_stage_counts_as_done_for_the_current_checkpoint_only(v31, tmp_path,
     assert not done()
 
 
+# --- A failed upload to Hugging Face ----------------------------------------------------------
+
+@pytest.fixture
+def hub_down(monkeypatch):
+    import huggingface_hub
+
+    refused = []
+
+    def upload_file(self, *, path_in_repo, **_):
+        refused.append(path_in_repo)
+        raise OSError("429 Too Many Requests")
+
+    monkeypatch.setenv("HF_TOKEN", "x")
+    monkeypatch.setattr(huggingface_hub.HfApi, "upload_file", upload_file)
+    return refused
+
+
+def _started_depths(module, monkeypatch, *argv):
+    started = []
+    flag = "--worker-depth" if "v31" in module.__name__ else "--worker-T"
+    monkeypatch.setattr(module, "require_sandbox", lambda: None)
+    monkeypatch.setattr(module.subprocess, "call", lambda cmd, env: started.append(cmd[cmd.index(flag) + 1]) or 0)
+    monkeypatch.setattr(sys, "argv", ["x", "--hf-repo", "me/repo", *argv])
+    module.main()
+    return started
+
+
+def test_v31_goes_on_when_an_upload_fails(v31, hub_down, monkeypatch, tmp_path, ckpt):
+    v31.module.run_worker_t2(model_id="Qwen/x", ckpt_dir=ckpt.parent, out_dir=tmp_path, cache_dir=tmp_path,
+                             hf_repo="me/repo", hf_out_prefix="p")
+    assert (tmp_path / "gpqa_gate50_v31_T2_cd025.jsonl").exists(), "the last stage of the worker"
+    assert {"p/tournament_v31.json", "p/gpqa_gate50_v31_T2.jsonl"} <= set(hub_down)
+    hub_down.clear()
+    args = ["--ckpt-dir", str(tmp_path / "none"), "--out-dir", str(tmp_path / "o"), "--hf-out-prefix", "p"]
+    assert _started_depths(v31.module, monkeypatch, *args) == ["2", "3", "4"]
+    assert hub_down == ["p/scoreboard_uncapped.json"] * 3
+
+
+def test_grid_goes_on_when_an_upload_fails(hub_down, monkeypatch, tmp_path, ckpt):
+    import scripts.vllm_eval_grid as grid
+
+    (tmp_path / "aime_2024_T2.jsonl").write_text("")
+    args = ["--ckpt", str(ckpt), "--out-dir", str(tmp_path), "--cache-dir", str(tmp_path / "c"), "--passes", "2,3,1"]
+    assert _started_depths(grid, monkeypatch, *args) == ["2", "3", "1"]
+    assert len(hub_down) == 3
+
+
 # --- What a cap can tell ----------------------------------------------------------------------
 
 def _row(i, tokens, finish, passed):

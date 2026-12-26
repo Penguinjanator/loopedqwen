@@ -546,7 +546,10 @@ def main() -> None:
             api = HfApi()
             for f in out_dir.glob("*_T*.jsonl"):
                 if f.is_file():
-                    api.upload_file(path_or_fileobj=str(f), path_in_repo=f"v3_runs/vllm_eval_stage1a_600/{f.name}", repo_id=args.hf_repo)
+                    try:
+                        api.upload_file(path_or_fileobj=str(f), path_in_repo=f"v3_runs/vllm_eval_stage1a_600/{f.name}", repo_id=args.hf_repo)
+                    except Exception as exc:
+                        print(f"[hf-upload warn] {f.name}: {exc}", flush=True)
 
     board = aggregate_scoreboard(out_dir, out_name=f"scoreboard_T{tag}.json")
     print("\n================ FINAL vLLM REPRESENTATIVE SCOREBOARD ================", flush=True)
