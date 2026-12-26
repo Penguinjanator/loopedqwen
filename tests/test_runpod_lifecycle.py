@@ -900,7 +900,7 @@ class EvalEndOfJobTest(EndOfJobChecks, RemoteJobCase):
             if len(looks) == 1:
                 cloud.now += 10**6  # the laptop sleeps
                 return "working"
-            if len(looks) == 2:
+            if len(looks) < 12:
                 raise subprocess.TimeoutExpired("ssh", 30)  # Wi-Fi is not back yet
             if len(looks) < 40:
                 return "UPLOAD_FAILED:5000"
@@ -908,6 +908,16 @@ class EvalEndOfJobTest(EndOfJobChecks, RemoteJobCase):
 
         ended, _ = self.run_launcher(state)
         self.assertEqual((ended, len(looks)), (0, 40))
+
+    def test_pod_that_cannot_be_reached_is_terminated_at_last(self) -> None:
+        def unreachable(_cloud, _t):
+            raise subprocess.TimeoutExpired("ssh", 30)
+
+        ended, _ = self.run_launcher(unreachable)
+        self.assertNotEqual(ended, 0)
+        self.assertEqual(self.cloud.pods, {})
+        # 90 min for the job, 45 to upload, 2 h that the pod keeps its results, and some slack
+        self.assertLess(self.cloud.now - self.launched_at, (90 + 45 + 120 + 25) * 60)
 
     def test_pod_that_never_finishes_is_terminated(self) -> None:
         ended, out = self.run_launcher(lambda _cloud, _t: "working")

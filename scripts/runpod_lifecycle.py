@@ -469,7 +469,8 @@ class JobWatch:
         self.pods, self.pod_id, self.host, self.port, self.job = pods, pod_id, host, port, job
         # Counted from the launch, like the pod's own `timeout`, not from the search for a GPU.
         self.deadline = time.time() + max_secs + UPLOAD_SECS + READ_SECS + SLACK_SECS
-        self.late_polls = 0
+        self.late_since: float | None = None  # when the first poll after the deadline was
+        self.late_looks = 0
         self.holding = False
         pods.running[pod_id] = f"The pod uploads the results of {job} to Hugging Face and then terminates itself."
 
@@ -481,11 +482,15 @@ class JobWatch:
         self.give_up()
 
     def overdue(self) -> bool:
-        """Past the deadline, and still not finished after 3 more looks: a laptop that slept
-        through the deadline must not terminate the pod without having looked at it."""
-        if time.time() >= self.deadline:
-            self.late_polls += 1
-        return self.late_polls > 3
+        """Past the deadline, and still not finished in 3 more looks at the pod: a laptop that slept
+        through the deadline must not terminate it unseen. A pod that cannot be reached may be
+        keeping results it could not upload, so it gets the time that it would keep them."""
+        now = time.time()
+        if now < self.deadline:
+            return False
+        if self.late_since is None:
+            self.late_since = now
+        return self.late_looks >= 3 or now - self.late_since > HOLD_SECS
 
     def give_up(self) -> None:
         """Call when overdue: the pod may be terminated now."""
@@ -506,6 +511,8 @@ class JobWatch:
         """The job's exit code once the pod may be terminated, else None."""
         state = dict(re.findall(r"^(DONE|UPLOAD_FAILED):(-?\d+)\s*$", out, re.M))
         rc = int(state["DONE"]) if "DONE" in state else None
+        if self.late_since is not None:
+            self.late_looks += 1
         if rc is not None:
             self.pods.running.pop(self.pod_id, None)
         if "UPLOAD_FAILED" not in state:
@@ -523,7 +530,7 @@ class JobWatch:
             self.pods.release(self.pod_id)
             return rc or RC_NOT_SAVED
         if not self.holding:
-            self.holding, self.late_polls = True, 0
+            self.holding, self.late_since, self.late_looks = True, None, 0
             left = max(0, int(state["UPLOAD_FAILED"]))
             self.deadline = max(self.deadline, time.time() + left + READ_SECS + SLACK_SECS)
             sources = " ".join(f"root@{self.host}:/workspace/loopedqwen/{folder}" for folder in self.results)
