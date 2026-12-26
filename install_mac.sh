@@ -164,20 +164,36 @@ else
     "https://raw.githubusercontent.com/${GITHUB_REPO}/main/scripts/export_mlx_serve_pack.py"
 fi
 
-# Find a non-stub python3 (avoid triggering macOS Xcode CLT GUI popup on /usr/bin/python3)
-SYS_PY=""
-for _cand_py in \
-  "$INSTALL_ROOT/mlx-venv/bin/python" \
-  "/opt/homebrew/bin/python3" \
-  "/usr/local/bin/python3" \
-  "$(command -v python3 || true)"; do
-  if [[ -n "$_cand_py" && -x "$_cand_py" ]]; then
-    if [[ "$_cand_py" != "/usr/bin/python3" ]] || xcode-select -p >/dev/null 2>&1; then
-      SYS_PY="$_cand_py"
-      break
+MLX_VENV="$INSTALL_ROOT/mlx-venv"
+
+# mlx has wheels for arm64 Python 3.10+ only: not for the Xcode CLT 3.9 or an x86_64 build.
+python_fits_mlx() {
+  "$1" -c 'import platform, sys; sys.exit(sys.version_info < (3, 10) or platform.machine() != "arm64")' 2>/dev/null
+}
+
+# Print the first non-stub python3 (avoid triggering macOS Xcode CLT GUI popup on /usr/bin/python3)
+# for which the command $1 succeeds; without $1, any will do.
+find_python3() {
+  local check="${1:-true}" cand
+  for cand in \
+    "$MLX_VENV/bin/python" \
+    "/opt/homebrew/bin/python3" \
+    "/usr/local/bin/python3" \
+    "$(command -v python3 || true)"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      if [[ "$cand" != "/usr/bin/python3" ]] || xcode-select -p >/dev/null 2>&1; then
+        if "$check" "$cand"; then
+          echo "$cand"
+          return 0
+        fi
+      fi
     fi
-  fi
-done
+  done
+  return 1
+}
+
+# The export script needs only the standard library, so here any python3 is good enough.
+SYS_PY="$(find_python3 || true)"
 PROBE_ARGS=(--probe-local)
 if [[ -n "$BITS_CHOICE" ]]; then
   PROBE_ARGS+=(--bits "$BITS_CHOICE")
@@ -280,17 +296,23 @@ if [[ "$BACKEND" == "python" ]]; then
   fi
 
   echo "==> [2/3] Setting up isolated MLX Python environment ($INSTALL_ROOT/mlx-venv)..."
-  if [[ ! -x "$INSTALL_ROOT/mlx-venv/bin/python" ]]; then
-    if ! command -v uv >/dev/null 2>&1 && [[ -z "$SYS_PY" ]]; then
-      echo "    Installing standalone uv (avoids Xcode CLT popup on fresh Macs)..."
+  # An earlier run may have installed uv without this shell having it on PATH.
+  if ! command -v uv >/dev/null 2>&1 && [[ -x "$HOME/.local/bin/uv" ]]; then
+    export PATH="$HOME/.local/bin:$PATH"
+  fi
+  if ! python_fits_mlx "$MLX_VENV/bin/python"; then
+    rm -rf "$MLX_VENV"  # missing, broken, or made by an older installer from an unsupported python3
+    MLX_PY="$(find_python3 python_fits_mlx || true)"
+    if ! command -v uv >/dev/null 2>&1 && [[ -z "$MLX_PY" ]]; then
+      echo "    No arm64 Python 3.10+ found; installing standalone uv, which brings its own..."
       curl -LsSf https://astral.sh/uv/install.sh | sh
       export PATH="$HOME/.local/bin:$PATH"
     fi
     if command -v uv >/dev/null 2>&1; then
-      uv venv --python 3.12 "$INSTALL_ROOT/mlx-venv"
+      uv venv --python 3.12 "$MLX_VENV"
     else
-      "$SYS_PY" -m venv "$INSTALL_ROOT/mlx-venv"
-      "$INSTALL_ROOT/mlx-venv/bin/pip" install --upgrade pip
+      "$MLX_PY" -m venv "$MLX_VENV"
+      "$MLX_VENV/bin/pip" install --upgrade pip
     fi
   fi
   if command -v uv >/dev/null 2>&1; then
