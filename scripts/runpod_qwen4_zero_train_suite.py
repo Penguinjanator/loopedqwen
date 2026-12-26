@@ -4,7 +4,7 @@ for the 4-Experiment Qwen4-35B-A3B Suite (`Exp D`, `Exp A1/A2`, `Exp B`, `Exp C`
 
 Hard Safety Guarantees:
   1. Verifies `0` active RunPod pods before launch (unless `--allow-existing-pods`)
-     and verifies `0` active pods (`GET` check) in `finally:` after `terminate_pod`.
+     and verifies in `finally:` that no pod of this run is left (`PodGuard.close`).
   2. Queries live `costPerHr` on the provisioned `141 GB` H200 pod, writes `/workspace/JOB.json`,
      installs an on-pod `timeout` + `trap self_terminate EXIT` (`podTerminate` GraphQL), AND
      runs a local 45-second watchdog enforcing `spent_usd < --max-usd` (`$25.00` default, `< $30` cap).
@@ -30,14 +30,13 @@ ROOT = Path(__file__).resolve().parents[1]
 NEXT_ROOT = Path("/Volumes/Mover/model-work/loopedqwen-next")
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from runpod_lifecycle import PodCreateUnknown, create_pod_once
+from runpod_lifecycle import PodCreateUnknown, PodGuard, create_pod_once
 from runpod_v3_eval import scp_from, scp_to
 from runpod_v3_smoke import (
     gql,
     read_gh_token,
     read_hf_token,
     ssh_run,
-    terminate_pod,
     wait_for_ssh,
 )
 from runpod_v4_open_channel import find_runpod_api_key
@@ -595,6 +594,7 @@ def main() -> None:
     port = 0
     cost_hr = 3.99
     t_deploy = time.time()
+    pods = PodGuard(api_key)
 
     try:
         for _round in range(10):
@@ -611,7 +611,7 @@ def main() -> None:
                         pod_name=args.pod_name,
                         volume_gb=args.volume_gb,
                     )
-                    pod_id = cand_id  # Immediately bind `pod_id` so KeyboardInterrupt/BaseException always cleans up!
+                    pods.add(cand_id)  # From here on KeyboardInterrupt/BaseException always cleans up!
                 except PodCreateUnknown:
                     raise
                 except Exception as exc:
@@ -620,8 +620,7 @@ def main() -> None:
 
                 if cand_cost > 4.50:
                     print(f"[{now_jst_str()}] Rate ${cand_cost:.2f}/h > $4.50/h cap; terminating {cand_id}", flush=True)
-                    terminate_pod(api_key, cand_id)
-                    pod_id = ""
+                    pods.terminate(cand_id)
                     continue
 
                 try:
@@ -650,22 +649,19 @@ def main() -> None:
                         time.sleep(5)
                     if not preflight_ok:
                         raise RuntimeError("H200 preflight gate failed")
-                    host, port, cost_hr = cand_host, cand_port, cand_cost
+                    pod_id, host, port, cost_hr = cand_id, cand_host, cand_port, cand_cost
                     t_deploy = time.time()
                     break
                 except Exception as exc:
                     print(f"[{now_jst_str()}] Preflight failed on {cand_id} ({exc}); terminating...", flush=True)
-                    try:
-                        terminate_pod(api_key, cand_id)
-                        pod_id = ""
-                    except Exception:
-                        pass
+                    pods.terminate(cand_id)
             if pod_id:
                 break
             time.sleep(20)
 
         if not pod_id:
             raise RuntimeError("Could not provision a healthy 141 GB NVIDIA H200 pod")
+        pods.tidy(pod_id)
 
         # Reserve $0.60 safety buffer inside max_seconds so self_terminate + final sync complete cleanly < max_usd
         usable_usd = max(5.0, args.max_usd - 0.60)
@@ -830,7 +826,7 @@ def main() -> None:
                 live_pods = [p for p in gql(api_key, "query { myself { pods { id } } }")["myself"]["pods"] if p["id"] == pod_id]
                 if not live_pods:
                     print(f"[{now_jst_str()}] Pod {pod_id} already self-terminated.", flush=True)
-                    pod_id = ""
+                    pods.forget(pod_id)
                     break
             except Exception as exc:
                 print(f"[watchdog gql warn] {exc}", flush=True)
@@ -839,18 +835,8 @@ def main() -> None:
             raise RuntimeError(f"Remote suite exited with non-zero rc={suite_exit_code}; check {args.local_out / 'zero_train_suite.log'}")
 
     finally:
-        if pod_id:
-            print(f"[{now_jst_str()}] Terminating pod {pod_id}...", flush=True)
-            for _ in range(5):
-                try:
-                    terminate_pod(api_key, pod_id)
-                except Exception as exc:
-                    print(f"[teardown warn] {exc}", flush=True)
-                time.sleep(4)
-                rem = [p for p in list_my_pods(api_key) if p["id"] == pod_id]
-                if not rem:
-                    print(f"[{now_jst_str()}] Confirmed pod {pod_id} terminated (`0` billing).", flush=True)
-                    break
+        pods.close()
+    sys.exit(pods.exit_code(0))
 
 
 if __name__ == "__main__":

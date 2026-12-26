@@ -382,5 +382,36 @@ class GridOrphanTest(OrphanPodCase):
         self.assertEqual(self.cloud.pods, {})
 
 
+class SmokeOrphanTest(LauncherCase):
+    def test_ctrl_c_while_the_creation_request_is_in_flight(self) -> None:
+        self.cloud.create_faults = ["interrupt"]
+        ended, _ = self.launch("runpod_v3_smoke")
+        self.assertIsInstance(ended, KeyboardInterrupt)
+        self.assertEqual(self.cloud.pods, {})
+
+
+class ZeroTrainCase(OrphanPodCase):
+    def setUp(self) -> None:
+        super().setUp()
+        import runpod_qwen4_zero_train_suite as suite
+
+        stage = self.tmp / "runs/qwen4_35b_v41"
+        for rel in (
+            "hf_release_stage/ckpt_best.safetensors",
+            "hf_release_stage/ckpt_best.json",
+            "qwen4_35b_v41/data/sft_verified_qwen4_35b.jsonl",
+        ):
+            (stage / rel).parent.mkdir(parents=True, exist_ok=True)
+            (stage / rel).write_text("{}")
+        patch = mock.patch.object(suite, "ROOT", self.tmp)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+
+class ZeroTrainOrphanTest(ZeroTrainCase):
+    def test_no_orphans(self) -> None:
+        self.check_no_orphans("runpod_qwen4_zero_train_suite")
+
+
 if __name__ == "__main__":
     unittest.main()

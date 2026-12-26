@@ -201,8 +201,11 @@ def main() -> None:
     if args.gpu == "NVIDIA H100 80GB HBM3" and args.cloud == "COMMUNITY":
         candidates.extend([("NVIDIA H200", "COMMUNITY"), ("NVIDIA H100 80GB HBM3", "ALL")])
 
+    from runpod_lifecycle import PodGuard  # imports this module
+
     pod_id = None
     t_start = time.time()
+    pods = PodGuard(api_key)
     try:
         for gpu_type, cloud_type in candidates:
             try:
@@ -215,6 +218,7 @@ def main() -> None:
                     gh_token=gh_token,
                     ssh_pub=ssh_pub,
                 )
+                pods.add(pod_id)
                 break
             except RuntimeError as exc:
                 if "SUPPLY_CONSTRAINT" in str(exc):
@@ -275,11 +279,7 @@ echo "================ ALL SMOKE TESTS PASSED ================"
         print(f"[smoke] Remote script exited with code {rc} after {time.time() - t_start:.1f}s", flush=True)
         sys.exit(rc)
     finally:
-        if pod_id:
-            try:
-                terminate_pod(api_key, pod_id)
-            except Exception as exc:
-                print(f"[CRITICAL] Failed to terminate pod {pod_id}: {exc}", flush=True)
+        pods.close()
 
 
 if __name__ == "__main__":
