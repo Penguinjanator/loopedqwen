@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT / "vllm_looped_qwen38"))
 import pyarrow.parquet as pq
 from code_sandbox import require_sandbox, run_python
 from scripts.eval_public_coding import (
+    answer_text,
     build_aime_prompt,
     build_he_prompt,
     build_lcb_prompt,
@@ -105,10 +106,12 @@ def build_mmlu_pro_prompt(item: dict) -> str:
     )
 
 
-def grade_mmlu_pro(item: dict, raw_text: Optional[str]) -> bool:
+def grade_mmlu_pro(item: dict, raw_text: Optional[str], thinking: bool) -> bool:
     if not raw_text:
         return False
-    text = raw_text.rpartition("</think>")[2] if "</think>" in raw_text else raw_text
+    text = answer_text(raw_text, thinking)
+    if text is None:
+        return False
     gold = str(item["answer"]).strip().upper()
     m = MMLU_BOXED_RE.findall(text)
     if m:
@@ -246,11 +249,11 @@ def grade_item_for(suite_name: str, item: dict, text: str, thinking: bool) -> bo
     if suite_name.startswith("livecodebench"):
         return grade_livecodebench(item, extract_code(text, thinking))
     if suite_name.startswith("aime"):
-        return grade_aime(item, text)
+        return grade_aime(item, text, thinking)
     if suite_name.startswith("gpqa"):
-        return grade_gpqa(item, text)
+        return grade_gpqa(item, text, thinking)
     if suite_name.startswith("mmlu_pro"):
-        return grade_mmlu_pro(item, text)
+        return grade_mmlu_pro(item, text, thinking)
     raise ValueError(suite_name)
 
 

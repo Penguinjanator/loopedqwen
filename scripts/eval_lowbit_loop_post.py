@@ -253,8 +253,8 @@ def main() -> None:
         if k == "he":
             return grade_humaneval_plus(q["item"], extract_code(raw_text, True))
         if k == "gpqa":
-            return grade_gpqa(q["item"], raw_text)
-        return grade_aime(q["item"], raw_text)
+            return grade_gpqa(q["item"], raw_text, True)
+        return grade_aime(q["item"], raw_text, True)
 
     # ---------------- STEP 1: 14-Row Unified Memory & Prefill/Decode Speed Matrix ----------------
     long_code_ctx = ("# Reference module context\n" + "\n".join(

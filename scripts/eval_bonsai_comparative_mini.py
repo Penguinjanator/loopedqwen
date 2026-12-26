@@ -234,7 +234,9 @@ def build_prompt(suite: str, item: dict) -> str:
     )
 
 
-def grade_item(suite: str, item: dict, content: str) -> bool:
+def grade_item(suite: str, item: dict, content: str, *, thinking: bool, has_reasoning: bool, finish: str) -> bool:
+    if thinking and not has_reasoning and finish == "length" and "</think>" not in content:
+        return False  # cut off while still reasoning, so there is no answer
     if suite == "humaneval_plus_direct":
         return grade_humaneval_plus(item, content)
     if suite == "aime_2025":
@@ -371,7 +373,7 @@ def main() -> None:
                 reasoning = msg.get("reasoning_content") or ""
                 fin = ch.get("finish_reason", "")
                 ctoks = int((resp.get("usage") or {}).get("completion_tokens", 0))
-                ok = grade_item(suite_key, it, content)
+                ok = grade_item(suite_key, it, content, thinking=thinking, has_reasoning=bool(reasoning), finish=fin)
                 qid = it.get("task_id") or it.get("question_id") or f"{suite_key}:{idx}"
                 return {
                     "idx": idx,

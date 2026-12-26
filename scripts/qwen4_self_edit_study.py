@@ -641,7 +641,7 @@ def grade_cluster_generation(entry: dict, raw_text: str, finish_reason: str) -> 
     if "</think>" not in raw_text:
         return {"passed": False, "failure_class": "unclosed_think", "extracted": False}
     if entry["kind"] == "aime":
-        ok = bool(grade_aime(entry["item"], raw_text))
+        ok = bool(grade_aime(entry["item"], raw_text, True))
         return {
             "passed": ok,
             "failure_class": "pass" if ok else "wrong_answer",

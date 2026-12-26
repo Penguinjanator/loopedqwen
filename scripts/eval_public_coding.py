@@ -40,13 +40,17 @@ LCB_IMPORTS = (
 )
 
 
-def extract_code(text: str, thinking: bool) -> Optional[str]:
+def answer_text(text: str, thinking: bool) -> Optional[str]:
+    """What follows the reasoning, or None when the reasoning never ended: then there is no answer."""
     if "</think>" in text:
-        _, _, body = text.rpartition("</think>")
-    elif thinking or "<think>" in text:
+        return text.rpartition("</think>")[2]
+    return None if thinking or "<think>" in text else text
+
+
+def extract_code(text: str, thinking: bool) -> Optional[str]:
+    body = answer_text(text, thinking)
+    if body is None:
         return None
-    else:
-        body = text
     blocks = CODE_BLOCK_RE.findall(body)
     if blocks:
         return blocks[-1].strip()
@@ -154,10 +158,12 @@ def build_aime_prompt(item: dict) -> str:
 BOXED_RE = re.compile(r"\\boxed\{([^{}]+)\}")
 
 
-def grade_aime(item: dict, raw_text: Optional[str]) -> bool:
+def grade_aime(item: dict, raw_text: Optional[str], thinking: bool) -> bool:
     if not raw_text:
         return False
-    text = raw_text.rpartition("</think>")[2] if "</think>" in raw_text else raw_text
+    text = answer_text(raw_text, thinking)
+    if text is None:
+        return False
     gold = str(item["answer"]).strip().lstrip("0") or "0"
     boxed = BOXED_RE.findall(text)
     cand = None
@@ -378,7 +384,7 @@ def main():
                         out_ids, finish, el = res[i]
                         text = tok.decode(out_ids)
                         if use_raw_text:
-                            passed = grade_fn(items[i], text)
+                            passed = grade_fn(items[i], text, bool(args.thinking))
                         else:
                             code = extract_code(text, bool(args.thinking))
                             passed = grade_fn(items[i], code)

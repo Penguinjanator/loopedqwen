@@ -38,6 +38,7 @@ from scripts.eval_public_coding import (
     build_aime_prompt,
     build_he_prompt,
     build_lcb_prompt,
+    answer_text,
     extract_code,
     grade_aime,
     grade_humaneval_plus,
@@ -85,10 +86,12 @@ _GPQA_ANS = re.compile(r"(?:final\s+answer|answer)\s*(?:is|:)\s*\(?([A-Da-d])\)?
 _GPQA_LAST_OPT = re.compile(r"\b([A-D])\b")
 
 
-def grade_gpqa(item: dict, raw_text: Optional[str]) -> bool:
+def grade_gpqa(item: dict, raw_text: Optional[str], thinking: bool) -> bool:
     if not raw_text:
         return False
-    text = raw_text.rpartition("</think>")[2] if "</think>" in raw_text else raw_text
+    text = answer_text(raw_text, thinking)
+    if text is None:
+        return False
     gold = str(item["answer"]).strip().upper()
     m = _GPQA_BOXED.findall(text)
     if m:
@@ -98,6 +101,15 @@ def grade_gpqa(item: dict, raw_text: Optional[str]) -> bool:
         return m[-1].upper() == gold
     m = _GPQA_LAST_OPT.findall(text[-160:])
     return (m[-1].upper() == gold) if m else False
+
+
+def needs_think_end(api: str, text: str, finish: str) -> bool:
+    """Whether a thinking answer without </think> is unfinished.
+
+    A chat server may drop the reasoning without a trace. Then only an answer cut at the token
+    limit is taken for reasoning that never ended.
+    """
+    return api != "chat" or "<think>" in text or finish == "length"
 
 
 def _post_chat_completions(
@@ -478,12 +490,11 @@ def main() -> None:
                 )
             if n_toks == 0 or finish == "abort":
                 raise RuntimeError(f"Aborted/empty response for {bname} T={T} i={i} (finish={finish}, tokens={n_toks})")
+            thinking = use_thinking and needs_think_end(args.api, text, finish)
             if use_raw_text:
-                passed = grade_fn(items[i], text)
+                passed = grade_fn(items[i], text, thinking)
             else:
-                # For chat API where server already stripped reasoning into content, don't require <think> tags
-                code = extract_code(text, use_thinking and (args.api != "chat" or "<think>" in text))
-                passed = grade_fn(items[i], code)
+                passed = grade_fn(items[i], extract_code(text, thinking))
             return {
                 "benchmark": bname,
                 "T": T,

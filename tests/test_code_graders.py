@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 import code_sandbox  # noqa: E402
 from scripts import eval_public_coding as coding  # noqa: E402
 from scripts.eval_public_mlx_serve import grade_mbpp_plus  # noqa: E402
-from scripts.vllm_eval_grid import grade_humanevalfix  # noqa: E402
+from scripts.vllm_eval_grid import grade_humanevalfix, grade_item_for  # noqa: E402
 
 GOOD = "def add(a, b):\n    return a + b\n"
 BAD = "def add(a, b):\n    return a - b\n"
@@ -138,3 +138,39 @@ def test_mac_mini_script_grades_in_the_sandbox(mini, monkeypatch):
     assert not mini.grade_livecodebench(stdin, "```python\nprint(4)\n```")
     with pytest.raises(pickle.UnpicklingError):
         mini.decode_lcb_tests(_packed(_RunsCode()))
+
+
+RIGHT = {"aime_2024": ({"answer": "204"}, "\\boxed{204}"), "gpqa_diamond_full": ({"answer": "C"}, "\\boxed{C}"),
+         "mmlu_pro_500": ({"answer": "H"}, "\\boxed{H}")}
+
+
+@pytest.mark.parametrize("suite", RIGHT)
+def test_reasoning_that_never_ended_is_no_answer(suite):
+    item, answer = RIGHT[suite]
+    unfinished = f"<think>\nSo it could be {answer}. But wait, let me check"
+    assert not grade_item_for(suite, item, unfinished, thinking=True)
+    assert not grade_item_for(suite, item, unfinished.removeprefix("<think>\n"), thinking=True)
+    assert grade_item_for(suite, item, f"{unfinished}\n</think>\n\n{answer}", thinking=True)
+    assert not grade_item_for(suite, item, f"{unfinished}\n</think>\n\nI do not know.", thinking=True)
+    assert grade_item_for(suite, item, f"It is {answer}.", thinking=False)
+
+
+def test_unfinished_reasoning_from_a_chat_server():
+    from scripts.eval_public_mlx_serve import needs_think_end
+
+    assert needs_think_end("completions", "It is 3", "stop")
+    assert needs_think_end("chat", "It is 3, but wait", "length")
+    assert not needs_think_end("chat", "It is 3", "stop")  # the server took the reasoning out
+
+
+def test_mac_mini_script_does_not_grade_unfinished_reasoning(mini):
+    for suite in ("aime_2025", "gpqa_gate50"):
+        item, answer = RIGHT["aime_2024" if suite == "aime_2025" else "gpqa_diamond_full"]
+
+        def grade(content, has_reasoning, finish):
+            return mini.grade_item(suite, item, content, thinking=True, has_reasoning=has_reasoning, finish=finish)
+
+        assert not grade(f"Maybe {answer}. But wait", False, "length")
+        assert not grade("", True, "length")
+        assert grade(answer, True, "stop") and grade(answer, True, "length")
+        assert grade(f"Hm</think>{answer}", False, "stop")

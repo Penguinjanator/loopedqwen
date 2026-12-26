@@ -553,10 +553,7 @@ def grade_v4(sname: str, item: dict, full_txt: str, thinking: bool) -> bool:
     if sname in ("livecodebench_v6", "lcb_dsv41_all33"):
         return grade_livecodebench(item, extract_code(full_txt, thinking=thinking))
     if sname in ("aime_2024", "aime_2025"):
-        if thinking and "</think>" not in full_txt:
-            return False
-        body = full_txt.rpartition("</think>")[2] if "</think>" in full_txt else full_txt
-        return grade_aime(item, body)
+        return grade_aime(item, full_txt, thinking)
     if sname == "bfcl_tool_calling":
         return grade_bfcl_item(item, full_txt, thinking=thinking)
     if sname == "agentic_state_planner":

@@ -73,7 +73,7 @@ def main() -> None:
             "T": args.T,
             "i": i,
             "group": "regressed" if i in reg_set else "anchor",
-            "passed": grade_gpqa(items[i], text),
+            "passed": grade_gpqa(items[i], text, True),
             "finish": finish,
             "tokens": n_toks,
             "seconds": el,
