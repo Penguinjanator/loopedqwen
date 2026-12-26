@@ -28,7 +28,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -52,6 +52,7 @@ from scripts.eval_public_mlx_serve import (
     grade_gpqa,
     grade_mbpp_plus,
 )
+from scripts.run_identity import GRADING, TRUST_UNRECORDED_HELP, checkpoint_id, content_id, finished_or_set_aside
 
 MMLU_BOXED_RE = re.compile(r"\\boxed\{\s*\(?([A-Ja-j])\)?\s*\}")
 MMLU_ANS_RE = re.compile(r"(?:final\s+answer|answer)\s*(?:is|:)\s*\(?([A-Ja-j])\)?\b", re.I)
@@ -257,6 +258,35 @@ def grade_item_for(suite_name: str, item: dict, text: str, thinking: bool) -> bo
     raise ValueError(suite_name)
 
 
+def answers_identity(
+    model_id: str,
+    ckpt: str,
+    T: int,
+    cfg: Dict[str, Any],
+    prompts: Sequence[Tuple[int, str]],
+    *,
+    contrast: Optional[Sequence[Any]] = None,
+    clamp: str = "",
+) -> Dict[str, Any]:
+    """Everything that decides the answers and scores of one suite. ``contrast``: omega, reference, rms match.
+
+    A single pass runs the stock model, so no adapter or loop setting counts there.
+    """
+    looped = T > 1
+    return {
+        "model": model_id,
+        "checkpoint": checkpoint_id(ckpt or "auto") if looped else None,
+        "T": T,
+        "contrast": [float(contrast[0]), *map(str, contrast[1:])] if looped and contrast else None,
+        "clamp": str(clamp) if looped else "",
+        "effort": (cfg.get("effort") or "default") if cfg["thinking"] else "off",
+        "sampling": [float(cfg["temp"]), float(cfg["top_p"]), int(cfg["top_k"])],
+        "max_tokens": int(cfg["max_tokens"]),
+        "items": content_id([list(p) for p in prompts]),
+        "grading": GRADING,
+    }
+
+
 def run_worker_depth(
     model_id: str,
     ckpt: str,
@@ -265,6 +295,7 @@ def run_worker_depth(
     cache_dir: Path,
     hf_repo: str = "",
     smoke_only: bool = False,
+    trust_unrecorded: bool = False,
 ) -> None:
     """Executed inside an isolated subprocess with VLLM_LOOPED_NUM_PASSES=T."""
     import torch
@@ -327,11 +358,12 @@ def run_worker_depth(
         if T not in cfg["depths"]:
             continue
         out_f = out_dir / f"{sname}_T{T}.jsonl"
-        if out_f.exists():
-            existing = [json.loads(l) for l in out_f.read_text().splitlines() if l.strip()]
-            if any(r.get("summary") for r in existing):
-                print(f"[skip] {sname} T={T} already completed!", flush=True)
-                continue
+        identity = answers_identity(
+            model_id, ckpt, T, cfg, [(i, build_prompt_for(sname, it)) for i, it in enumerate(cfg["items"])]
+        )
+        if finished_or_set_aside(out_f, identity, trust_unrecorded=trust_unrecorded):
+            print(f"[skip] {sname} T={T} already completed!", flush=True)
+            continue
 
         items = cfg["items"]
         thinking = cfg["thinking"]
@@ -382,6 +414,7 @@ def run_worker_depth(
                 "passed": bool(passed),
                 "tokens": n_tok,
                 "finish": finish,
+                "run": content_id(identity),
             })
 
         n_pass = sum(r["passed"] for r in rows)
@@ -398,6 +431,7 @@ def run_worker_depth(
             "mean_tokens": round(total_toks / max(1, len(rows)), 1),
             "wall_sec": round(dt, 1),
             "agg_tok_per_s": round(tps, 1),
+            "identity": identity,
         }
         with out_f.open("w") as fh:
             for r in rows:
@@ -460,6 +494,7 @@ def main() -> None:
     ap.add_argument("--passes", default="2,3,1")
     ap.add_argument("--out-dir", default="runs/v3_bugopt/vllm_eval_stage1a_600")
     ap.add_argument("--cache-dir", default="/workspace/eval_cache")
+    ap.add_argument("--trust-unrecorded", action="store_true", help=TRUST_UNRECORDED_HELP)
     ap.add_argument("--hf-repo", default="sliderforthewin/loopedqwen-v3-staging")
     args = ap.parse_args()
     require_sandbox()
@@ -478,6 +513,7 @@ def main() -> None:
             cache_dir,
             hf_repo=args.hf_repo,
             smoke_only=args.smoke_only,
+            trust_unrecorded=args.trust_unrecorded,
         )
         return
 
@@ -498,7 +534,8 @@ def main() -> None:
     for T in pass_list:
         env = dict(os.environ, VLLM_LOOPED_CKPT=str(args.ckpt), VLLM_LOOPED_NUM_PASSES=str(T), VLLM_WORKER_MULTIPROC_METHOD="spawn")
         rc = subprocess.call(
-            [sys.executable, "-u", __file__, "--worker-T", str(T), "--model", args.model, "--ckpt", args.ckpt, "--out-dir", str(out_dir), "--cache-dir", str(cache_dir), "--hf-repo", args.hf_repo],
+            [sys.executable, "-u", __file__, "--worker-T", str(T), "--model", args.model, "--ckpt", args.ckpt, "--out-dir", str(out_dir), "--cache-dir", str(cache_dir), "--hf-repo", args.hf_repo]
+            + ["--trust-unrecorded"] * args.trust_unrecorded,
             env=env,
         )
         if rc != 0:

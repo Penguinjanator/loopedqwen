@@ -44,6 +44,7 @@ from scripts.eval_public_coding import (
     grade_humaneval_plus,
     grade_livecodebench,
 )
+from scripts.run_identity import GRADING, TRUST_UNRECORDED_HELP, content_id, is_of_run
 
 
 def build_mbpp_prompt(item: dict) -> str:
@@ -286,6 +287,7 @@ def main() -> None:
     ap.add_argument("--no-think-cap", action="store_true", help="Disable forced </think> cap (standard leaderboard mode)")
     ap.add_argument("--concurrency", type=int, default=16)
     ap.add_argument("--out", default="runs/v2_coder/eval_public")
+    ap.add_argument("--trust-unrecorded", action="store_true", help=TRUST_UNRECORDED_HELP)
     args = ap.parse_args()
     require_sandbox()
 
@@ -417,6 +419,12 @@ def main() -> None:
             think_cap = None
 
         out_file = out_root / f"{bname}.jsonl"
+        # The server does not say which checkpoint it holds, only under which name
+        run = content_id({
+            "model": model_id, "api": args.api, "thinking": use_thinking, "effort": effort if use_thinking else None,
+            "sampling": [temp, top_p, top_k, args.presence_penalty, args.seed if temp > 0.0 else None],
+            "max_tokens": max_toks, "think_cap": think_cap, "grading": GRADING,
+        })
         done: dict[tuple[int, int], dict] = {}
         if out_file.exists():
             for ln in out_file.read_text().splitlines():
@@ -429,6 +437,7 @@ def main() -> None:
                     and "i" in r
                     and int(r.get("tokens", 0)) > 0
                     and r.get("finish") != "abort"
+                    and is_of_run(r, run, trust_unrecorded=args.trust_unrecorded)
                 ):
                     done[(int(r["T"]), int(r["i"]))] = r
 
@@ -506,6 +515,7 @@ def main() -> None:
                 "tokens": n_toks,
                 "seconds": el,
                 "engine": "mlx-serve",
+                "run": run,
             }
 
         with out_file.open("a", buffering=1) as fh:
@@ -554,6 +564,7 @@ def main() -> None:
                 "top_p": top_p,
                 "top_k": top_k,
                 "engine": "mlx-serve",
+                "run": run,
             }
             with out_file.open("a", buffering=1) as fh:
                 fh.write(json.dumps(summary) + "\n")

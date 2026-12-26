@@ -55,6 +55,7 @@ sys.path.insert(0, str(ROOT / "vllm_looped_qwen38"))
 from code_sandbox import require_sandbox
 from scripts.run_identity import (
     GRADING,
+    TRUST_UNRECORDED_HELP,
     UNRECORDED,
     checkpoint_id,
     content_id,
@@ -1271,7 +1272,7 @@ def main() -> None:
     ap.add_argument(
         "--trust-unrecorded",
         action="store_true",
-        help="Reuse results stored before they recorded their checkpoint and settings. You vouch that they match",
+        help=TRUST_UNRECORDED_HELP,
     )
     ap.add_argument("--only-arms", default="", help="Optional comma-separated subset of arm tags to run in this shard")
     ap.add_argument("--worker-order", default="w1,w2,w3", help="Execution order of worker groups (w1,w2,w3)")

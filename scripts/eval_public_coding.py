@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT))
 import pyarrow.parquet as pq
 
 from code_sandbox import require_sandbox, run_python
+from scripts.run_identity import GRADING, TRUST_UNRECORDED_HELP, checkpoint_id, content_id, is_of_run
 
 CODE_BLOCK_RE = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL)
 
@@ -279,6 +280,7 @@ def main():
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--block-size", type=int, default=16)
     ap.add_argument("--out", default="runs/v2_coder/eval_public")
+    ap.add_argument("--trust-unrecorded", action="store_true", help=TRUST_UNRECORDED_HELP)
     args = ap.parse_args()
     require_sandbox()
 
@@ -333,17 +335,26 @@ def main():
             raise ValueError(f"Unknown benchmark: {bname}")
 
         out_file = out_root / f"{bname}.jsonl"
+        run = content_id({
+            "model": args.model, "checkpoint": checkpoint_id(args.checkpoint), "thinking": bool(args.thinking),
+            "effort": args.effort, "max_tokens": max_toks, "think_cap": think_cap, "grading": GRADING,
+        })
         done: dict[tuple[int, int], dict] = {}
+        others: list[dict] = []
         if out_file.exists():
             for ln in out_file.read_text().splitlines():
                 if not ln.strip():
                     continue
                 r = json.loads(ln)
-                if not r.get("summary") and "T" in r and "i" in r:
+                if not is_of_run(r, run, trust_unrecorded=args.trust_unrecorded):
+                    others.append(r)
+                elif not r.get("summary") and "T" in r and "i" in r:
                     done[(int(r["T"]), int(r["i"]))] = r
+            if others:
+                print(f"[resume] {len(others)} lines in {out_file} are from other settings: kept, not counted", flush=True)
             with out_file.open("w") as fh:
-                for k in sorted(done):
-                    fh.write(json.dumps(done[k]) + "\n")
+                for r in others + [done[k] for k in sorted(done)]:
+                    fh.write(json.dumps(r) + "\n")
 
         think_end = (
             tok.encode("</think>\n\n", add_special_tokens=False)
@@ -399,6 +410,7 @@ def main():
                             "tokens": len(out_ids),
                             "seconds": el,
                             "tok_per_s": agg_tps,
+                            "run": run,
                         }
                         done[(T, i)] = row
                         fh.write(json.dumps(row) + "\n")
@@ -441,6 +453,7 @@ def main():
                     "mean_tokens": sum(r["tokens"] for r in rows_T) / n_total,
                     "thinking": bool(args.thinking),
                     "effort": args.effort if args.thinking else None,
+                    "run": run,
                 }
                 fh.write(json.dumps(summary) + "\n")
                 print(f"[{bname} FINAL T={T}] {json.dumps(summary)}", flush=True)

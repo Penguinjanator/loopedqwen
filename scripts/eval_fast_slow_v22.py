@@ -1053,6 +1053,8 @@ def build_scorecard(eval_dir: Path, out_md: Path) -> Dict[str, Any]:
 
 
 def main() -> None:
+    from scripts.run_identity import TRUST_UNRECORDED_HELP
+
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--subworker", action="store_true")
     ap.add_argument("--batch-in", default="")
@@ -1080,8 +1082,7 @@ def main() -> None:
     ap.add_argument("--think-budget", type=int, default=28672)
     ap.add_argument("--stochastic-n", type=int, default=3)
     ap.add_argument("--only-suites", default="")
-    ap.add_argument("--trust-unrecorded", action="store_true",
-                    help="Reuse results stored before they recorded their checkpoint and settings. You vouch that they match")
+    ap.add_argument("--trust-unrecorded", action="store_true", help=TRUST_UNRECORDED_HELP)
     ap.add_argument("--out-dir", default=os.environ.get("FAST_SLOW_EVAL_DIR", "outputs/fast_slow_v22/eval_8suite"))
     args = ap.parse_args()
 

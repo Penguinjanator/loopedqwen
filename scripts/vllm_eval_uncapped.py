@@ -47,6 +47,17 @@ from scripts.vllm_eval_grid import (
     download_parquet_cached,
     grade_item_for,
     load_all_suites,
+    answers_identity,
+)
+from scripts.run_identity import (
+    TRUST_UNRECORDED_HELP,
+    UNRECORDED,
+    content_id,
+    differences,
+    finished_or_set_aside,
+    is_of_run,
+    read_rows,
+    summary_row,
 )
 
 
@@ -254,61 +265,58 @@ def load_cached_or_prev(
     *,
     reuse_prev_stops: bool,
     reuse_t1_completed: bool,
+    identity: Dict[str, Any],
+    trust_unrecorded: bool = False,
     tag: str = "",
 ) -> Dict[int, dict]:
+    """Answers of the same run, or of a shorter-capped one where they ended before the cap."""
     done: Dict[int, dict] = {}
+
+    def previous(path: Path, *, any_cap: bool) -> List[dict]:
+        summary = summary_row(path)
+        if summary is None:
+            return []
+        stored = summary.get("identity")
+        if stored and any_cap:
+            stored = {**stored, "max_tokens": identity["max_tokens"]}
+        why = differences(stored, identity)
+        if why and not (why == [UNRECORDED] and trust_unrecorded):
+            print(f"[not reused] {path}: {'; '.join(why)}", flush=True)
+            return []
+        return [r for r in read_rows(path) if not r.get("summary")]
 
     # 1. For unmodified Stock T=1, reuse already-completed 80k full suites (AIME 24/25, HE+)
     if T == 1 and reuse_t1_completed and prev_dir:
-        p80 = prev_dir / f"{sname}_T1.jsonl"
-        if p80.exists():
-            lines = [json.loads(l) for l in p80.read_text().split("\n") if l.strip()]
-            if any(r.get("summary") for r in lines) and any("passed_64k" in r for r in lines):
-                for r in lines:
-                    if not r.get("summary"):
-                        done[int(r["i"])] = r
+        rows = previous(prev_dir / f"{sname}_T1.jsonl", any_cap=False)
+        if any("passed_64k" in r for r in rows):
+            done.update((int(r["i"]), r) for r in rows)
 
     # 2. For stage1a-completion, reuse deterministic 24k stop items
     if reuse_prev_stops and prev_dir:
-        p = prev_dir / f"{sname}_T{T}.jsonl"
-        if p.exists():
-            for line in p.read_text().split("\n"):
-                if not line.strip():
-                    continue
-                r = json.loads(line)
-                if r.get("summary"):
-                    continue
-                if r.get("finish") != "length":
-                    idx = int(r["i"])
-                    ok = bool(r["passed"])
-                    ntok = int(r["tokens"])
-                    done[idx] = {
-                        "suite": sname,
-                        "T": T,
-                        "i": idx,
-                        "passed_24k": ok,
-                        "passed_64k": ok,
-                        "passed": ok,
-                        "tokens": ntok,
-                        "finish_24k": "stop",
-                        "finish_64k": "stop",
-                        "finish": str(r.get("finish", "stop")),
-                        "reused_24k_stop": True,
-                    }
+        for r in previous(prev_dir / f"{sname}_T{T}.jsonl", any_cap=True):
+            ntok = int(r["tokens"])
+            if r.get("finish") != "length" and ntok <= 24576:
+                idx = int(r["i"])
+                ok = bool(r["passed"])
+                done[idx] = {
+                    "suite": sname,
+                    "T": T,
+                    "i": idx,
+                    "passed_24k": ok,
+                    "passed_64k": ok,
+                    "passed": ok,
+                    "tokens": ntok,
+                    "finish_24k": "stop",
+                    "finish_64k": "stop",
+                    "finish": str(r.get("finish", "stop")),
+                    "reused_24k_stop": True,
+                }
 
     # 3. Resume any crash-safe per-rollout streamed items from .stream.jsonl
     eff_tag = tag or f"T{T}"
-    sp = out_dir / f"{sname}_{eff_tag}.stream.jsonl"
-    if sp.exists():
-        for line in sp.read_text().split("\n"):
-            if not line.strip():
-                continue
-            try:
-                r = json.loads(line)
-                if "i" in r and "passed_64k" in r:
-                    done[int(r["i"])] = r
-            except Exception:
-                continue
+    for r in read_rows(out_dir / f"{sname}_{eff_tag}.stream.jsonl"):
+        if "i" in r and "passed_64k" in r and is_of_run(r, content_id(identity), trust_unrecorded=trust_unrecorded):
+            done[int(r["i"])] = r
     return done
 
 
@@ -326,6 +334,7 @@ def run_worker_depth(
     hf_repo: str = "",
     hf_out_prefix: str = "v3_runs/vllm_eval_stage1a_80k",
     tag: str = "",
+    trust_unrecorded: bool = False,
 ) -> None:
     import torch
     from transformers import AutoTokenizer
@@ -423,6 +432,8 @@ def run_worker_depth(
     # overlaps long stragglers across AIME24, AIME25, LCB v6, and GPQA simultaneously!
     pending_jobs: List[Tuple[str, int, dict, dict, SamplingParams, str]] = []
     suite_reused: Dict[str, Dict[int, dict]] = {}
+    identities: Dict[str, Dict[str, Any]] = {}
+    omega = os.environ.get("VLLM_LOOPED_CD_OMEGA")
     active_suites: List[str] = []
     t1_reusable_suites = {"aime_2024_official", "aime_2025_official", "humaneval_plus_direct"}
 
@@ -431,11 +442,18 @@ def run_worker_depth(
         if T not in cfg["depths"]:
             continue
         out_f = out_dir / f"{sname}_{eff_tag}.jsonl"
-        if out_f.exists():
-            existing = [json.loads(l) for l in out_f.read_text().split("\n") if l.strip()]
-            if any(r.get("summary") for r in existing):
-                print(f"[skip] {sname} {eff_tag} already completed in {out_f}!", flush=True)
-                continue
+        identities[sname] = answers_identity(
+            model_id, ckpt, T, cfg, [(i, build_prompt_for(sname, it)) for i, it in enumerate(cfg["items"])],
+            contrast=(
+                omega,
+                os.environ.get("VLLM_LOOPED_CD_REF", "prev"),
+                os.environ.get("VLLM_LOOPED_CD_RMS_MATCH", "1") not in ("0", "false", "False"),
+            ) if omega else None,
+            clamp=os.environ.get("VLLM_LOOPED_CLAMP_PASS_IDX", ""),
+        )
+        if finished_or_set_aside(out_f, identities[sname], trust_unrecorded=trust_unrecorded):
+            print(f"[skip] {sname} {eff_tag} already completed in {out_f}!", flush=True)
+            continue
 
         active_suites.append(sname)
         reused = load_cached_or_prev(
@@ -445,6 +463,8 @@ def run_worker_depth(
             T,
             reuse_prev_stops=bool(cfg.get("reuse_prev")),
             reuse_t1_completed=(T == 1 and aime_trials == 1 and sname in t1_reusable_suites),
+            identity=identities[sname],
+            trust_unrecorded=trust_unrecorded,
             tag=eff_tag,
         )
         suite_reused[sname] = reused
@@ -527,6 +547,7 @@ def run_worker_depth(
             "finish": finish_80k,
             "reused_24k_stop": False,
             "tail": tail_snip,
+            "run": content_id(identities[sname]),
         }
 
     gen_results: Dict[Tuple[str, int], dict] = {}
@@ -619,7 +640,7 @@ def run_worker_depth(
         rows = []
         for idx in range(len(items)):
             if idx in reused:
-                rows.append(reused[idx])
+                rows.append({**reused[idx], "run": content_id(identities[sname])})
             else:
                 rows.append(gen_results[(sname, idx)])
 
@@ -653,6 +674,7 @@ def run_worker_depth(
             "reused_stops": len(reused),
             "newly_generated": n_tot - len(reused),
             "combined_wall_sec": round(dt_all, 1),
+            "identity": identities[sname],
         }
         out_f = out_dir / f"{sname}_{eff_tag}.jsonl"
         out_f.write_text("\n".join(json.dumps(r) for r in rows + [summary]) + "\n")
@@ -728,6 +750,7 @@ def main() -> None:
     ap.add_argument("--hf-out-prefix", default="v3_runs/vllm_eval_stage1a_80k")
     ap.add_argument("--worker-depth", type=int, default=0)
     ap.add_argument("--worker-tag", default="")
+    ap.add_argument("--trust-unrecorded", action="store_true", help=TRUST_UNRECORDED_HELP)
     args = ap.parse_args()
     require_sandbox()
 
@@ -752,6 +775,7 @@ def main() -> None:
             hf_repo=args.hf_repo,
             hf_out_prefix=args.hf_out_prefix,
             tag=args.worker_tag,
+            trust_unrecorded=args.trust_unrecorded,
         )
         return
 
@@ -809,6 +833,8 @@ def main() -> None:
         ]
         if ckpt_abs:
             cmd.extend(["--ckpt", ckpt_abs])
+        if args.trust_unrecorded:
+            cmd.append("--trust-unrecorded")
 
         rc = subprocess.call(cmd, env=env)
         if rc != 0:
