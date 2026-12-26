@@ -316,7 +316,7 @@ def main():
         elif bname == "livecodebench_v6":
             items = [
                 json.loads(l)
-                for l in (ROOT / "data/public_benchmarks/test6.jsonl").read_text().splitlines()
+                for l in (ROOT / "data/public_benchmarks/test6.jsonl").read_text().split("\n")
                 if l.strip()
             ][: args.n_lcb]
             prompt_fn = build_lcb_prompt
@@ -342,7 +342,7 @@ def main():
         done: dict[tuple[int, int], dict] = {}
         others: list[dict] = []
         if out_file.exists():
-            for ln in out_file.read_text().splitlines():
+            for ln in out_file.read_text().split("\n"):
                 if not ln.strip():
                     continue
                 r = json.loads(ln)

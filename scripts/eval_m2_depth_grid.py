@@ -123,10 +123,10 @@ def main() -> None:
     ]
 
     tok = AutoTokenizer.from_pretrained(str(root / "models/Qwen3.8-27B-8bit"), local_files_only=True)
-    lcb_all = [json.loads(l) for l in (root / "data/public_benchmarks/test6.jsonl").read_text().splitlines() if l.strip()]
+    lcb_all = [json.loads(l) for l in (root / "data/public_benchmarks/test6.jsonl").read_text().split("\n") if l.strip()]
     he_all = pq.read_table(str(root / "data/public_benchmarks/test-00000-of-00001-5973903632b82d40.parquet")).to_pylist()
-    gpqa_all = [json.loads(l) for l in (root / "data/public_benchmarks/gpqa_diamond.jsonl").read_text().splitlines() if l.strip()]
-    aime_all = [json.loads(l) for l in (root / "data/public_benchmarks/aime_2025.jsonl").read_text().splitlines() if l.strip()]
+    gpqa_all = [json.loads(l) for l in (root / "data/public_benchmarks/gpqa_diamond.jsonl").read_text().split("\n") if l.strip()]
+    aime_all = [json.loads(l) for l in (root / "data/public_benchmarks/aime_2025.jsonl").read_text().split("\n") if l.strip()]
 
     questions: list[dict[str, Any]] = []
     for idx in (23, 25, 33, 35, 38, 39):
@@ -237,7 +237,7 @@ def main() -> None:
         done_map: dict[int, dict] = {}
         prev_sec = 0.0
         if jsonl_f.is_file():
-            for l in jsonl_f.read_text().splitlines():
+            for l in jsonl_f.read_text().split("\n"):
                 if l.strip():
                     r = json.loads(l)
                     done_map[int(r["idx"])] = r

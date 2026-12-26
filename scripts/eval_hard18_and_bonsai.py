@@ -83,7 +83,7 @@ def main() -> None:
         questions: list[dict[str, Any]] = []
         lcb_all = [
             json.loads(l)
-            for l in (root / "data/public_benchmarks/test6.jsonl").read_text().splitlines()
+            for l in (root / "data/public_benchmarks/test6.jsonl").read_text().split("\n")
             if l.strip()
         ]
         for idx in (23, 25, 33, 35, 38, 39):
@@ -113,7 +113,7 @@ def main() -> None:
 
         gpqa_all = [
             json.loads(l)
-            for l in (root / "data/public_benchmarks/gpqa_diamond.jsonl").read_text().splitlines()
+            for l in (root / "data/public_benchmarks/gpqa_diamond.jsonl").read_text().split("\n")
             if l.strip()
         ]
         for idx in (1, 31, 64, 119):
@@ -129,7 +129,7 @@ def main() -> None:
 
         aime_all = [
             json.loads(l)
-            for l in (root / "data/public_benchmarks/aime_2025.jsonl").read_text().splitlines()
+            for l in (root / "data/public_benchmarks/aime_2025.jsonl").read_text().split("\n")
             if l.strip()
         ]
         for idx in (15, 20):
@@ -288,7 +288,7 @@ def main() -> None:
 
         done_by_idx: dict[int, dict[str, Any]] = {}
         if items_jsonl.is_file():
-            for line in items_jsonl.read_text().splitlines():
+            for line in items_jsonl.read_text().split("\n"):
                 if line.strip():
                     r = json.loads(line)
                     done_by_idx[int(r["idx"])] = r

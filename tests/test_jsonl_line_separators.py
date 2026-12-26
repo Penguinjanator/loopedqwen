@@ -21,6 +21,8 @@ JSONL_READERS = [
     "build_qwen4_anchor_rows.py", "curate_qwen4_v11_rows.py", "distill_qwen4_hard_frontier.py", "distill_v3_direct.py",
     "qwen4_self_edit_study.py", "runpod_qwen4_35b_smart.py", "runpod_v3_train.py", "runpod_v4_open_channel.py",
     "vllm_eval_grid.py", "vllm_eval_uncapped.py", "vllm_eval_v4_six_arm.py",
+    "eval_public_mlx_serve.py", "eval_public_coding.py", "eval_lowbit_loop_post.py", "eval_hard18_and_bonsai.py",
+    "eval_m2_depth_grid.py", "eval_bonsai_comparative_mini.py", "floodgates_experiment.py",
 ]
 
 

@@ -319,7 +319,7 @@ def main() -> None:
         elif bname in ("mbpp_plus", "mbpp_plus_direct"):
             items = [
                 json.loads(l)
-                for l in (ROOT / "data/public_benchmarks/mbpp_plus.jsonl").read_text().splitlines()
+                for l in (ROOT / "data/public_benchmarks/mbpp_plus.jsonl").read_text().split("\n")
                 if l.strip()
             ]
             prompt_fn = build_mbpp_prompt
@@ -332,7 +332,7 @@ def main() -> None:
         elif bname in ("livecodebench_v6", "livecodebench_v6_16k", "livecodebench_v6_official"):
             items = [
                 json.loads(l)
-                for l in (ROOT / "data/public_benchmarks/test6.jsonl").read_text().splitlines()
+                for l in (ROOT / "data/public_benchmarks/test6.jsonl").read_text().split("\n")
                 if l.strip()
             ][: args.n_lcb]
             prompt_fn = build_lcb_prompt
@@ -374,7 +374,7 @@ def main() -> None:
         elif bname in ("aime_2025_16k", "aime_2025_official"):
             items = [
                 json.loads(l)
-                for l in (ROOT / "data/public_benchmarks/aime_2025.jsonl").read_text().splitlines()
+                for l in (ROOT / "data/public_benchmarks/aime_2025.jsonl").read_text().split("\n")
                 if l.strip()
             ]
             prompt_fn = build_aime_prompt
@@ -391,7 +391,7 @@ def main() -> None:
         elif bname in ("gpqa_diamond", "gpqa_diamond_official"):
             items = [
                 json.loads(l)
-                for l in (ROOT / "data/public_benchmarks/gpqa_diamond.jsonl").read_text().splitlines()
+                for l in (ROOT / "data/public_benchmarks/gpqa_diamond.jsonl").read_text().split("\n")
                 if l.strip()
             ]
             prompt_fn = build_gpqa_prompt
@@ -428,7 +428,7 @@ def main() -> None:
         })
         done: dict[tuple[int, int], dict] = {}
         if out_file.exists():
-            for ln in out_file.read_text().splitlines():
+            for ln in out_file.read_text().split("\n"):
                 if not ln.strip():
                     continue
                 r = json.loads(ln)

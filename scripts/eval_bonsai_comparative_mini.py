@@ -332,7 +332,7 @@ def main() -> None:
             jsonl_f = out_dir / f"{suite_key}.jsonl"
             done_map: dict[int, dict] = {}
             if jsonl_f.is_file():
-                for line in jsonl_f.read_text().splitlines():
+                for line in jsonl_f.read_text().split("\n"):
                     if line.strip():
                         r = json.loads(line)
                         done_map[int(r["idx"])] = r

@@ -20,7 +20,7 @@ from floodgates_protocol import draft_cache_indices, run_speculation
 
 
 def read_data(path):
-    rows = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+    rows = [json.loads(line) for line in Path(path).read_text().split("\n") if line.strip()]
     ids, prompts = set(), set()
     for r in rows:
         if (not isinstance(r.get("id"), str) or not r["id"] or
