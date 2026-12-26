@@ -36,17 +36,30 @@ def _needed(rel: str) -> set:
     return seen
 
 
-def _upload_lists():
+def _file_lists():
     for launcher in sorted((ROOT / "scripts").glob("runpod_*.py")):
         for node in ast.walk(ast.parse(launcher.read_text())):
             if isinstance(node, (ast.List, ast.Tuple)):
                 files = [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
-                evals = [f for f in files if "eval_" in f and f.endswith(".py") and (ROOT / f).is_file()]
-                if evals:
-                    yield pytest.param(files, evals, id=f"{launcher.stem}-{len(files)}-files")
+                yield files, f"{launcher.stem}-{len(files)}-files"
+
+
+def _upload_lists():
+    for files, name in _file_lists():
+        evals = [f for f in files if "eval_" in f and f.endswith(".py") and (ROOT / f).is_file()]
+        if evals:
+            yield pytest.param(files, evals, id=name)
 
 
 @pytest.mark.parametrize("files, evals", _upload_lists())
 def test_evaluation_scripts_are_sent_with_what_they_import(files, evals):
     missing = set().union(*map(_needed, evals)) - set(files)
     assert not missing
+
+
+@pytest.mark.parametrize("files", [
+    pytest.param(files, id=name) for files, name in _file_lists() if "scripts/train_v3_rlvr.py" in files
+])
+def test_the_rlvr_trainer_is_sent_with_what_runs_model_code_for_it(files):
+    """It imports the checker inside a function: an older one in the clone runs the code without the sandbox."""
+    assert not (_needed("scripts/distill_v3_direct.py") | {"code_sandbox.py"}) - set(files)

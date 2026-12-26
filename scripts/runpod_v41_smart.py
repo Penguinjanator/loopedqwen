@@ -171,6 +171,8 @@ mkdir -p /workspace/loopedqwen/tests /workspace/loopedqwen/runs/v41_progressive 
             "vllm_looped_qwen38/vllm_looped_qwen38/modeling_looped_qwen3_5.py",
             "vllm_looped_qwen38/vllm_looped_qwen38/worker_ext.py",
             "scripts/train_v3_rlvr.py",
+            "scripts/distill_v3_direct.py",
+            "scripts/build_v3_dataset.py",
             "code_sandbox.py",
             "scripts/eval_public_coding.py",
             "scripts/eval_public_mlx_serve.py",

@@ -507,6 +507,8 @@ mkdir -p /workspace/loopedqwen/tests /workspace/loopedqwen/runs/qwen4_35b_v41/ev
             "scripts/eval_public_coding.py",
             "scripts/train_flash_loop.py",
             "scripts/train_v3_rlvr.py",
+            "scripts/distill_v3_direct.py",
+            "scripts/build_v3_dataset.py",
             "scripts/eval_public_mlx_serve.py",
             "scripts/vllm_eval_grid.py",
             "scripts/run_identity.py",
