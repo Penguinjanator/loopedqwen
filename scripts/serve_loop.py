@@ -290,7 +290,8 @@ class BenchmarkAPI(APIHandler):
             logging.exception("MTP generation failed")
             self.send_json({"error": str(exc)}, 400 if isinstance(exc, ValueError) else 500)
             return
-        raw_text = tok.decode(out_ids)
+        # The end-of-turn token belongs to token_ids and usage, not to the text.
+        raw_text = tok.decode(out_ids[:-1] if out_ids[-1] in eos_ids else out_ids)
         reasoning_content = None
         content = raw_text
         if on and "</think>" in raw_text:

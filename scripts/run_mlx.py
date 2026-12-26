@@ -188,6 +188,8 @@ def main() -> None:
             stats_out=stats,
         ):
             emitted.append(step.token)
+            if step.token in eos_ids:
+                break
             sys.stdout.write(tokenizer.decode([step.token]))
             sys.stdout.flush()
         dt = max(1e-6, time.perf_counter() - t0)

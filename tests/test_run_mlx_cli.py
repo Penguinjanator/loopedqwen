@@ -75,3 +75,9 @@ def test_default_run_with_mtp_writes_the_greedy_answer(run):
     with_mtp = run()
     assert len(with_mtp) == 12
     assert with_mtp == run("--no-mtp")
+
+
+def test_end_of_turn_token_is_not_printed(run):
+    answer = run()
+    eos = answer[5]
+    assert run(eos=eos) == run("--no-mtp", eos=eos) == answer[: answer.index(eos)]

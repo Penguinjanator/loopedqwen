@@ -176,3 +176,16 @@ def test_mtp_failure_is_answered_and_the_server_goes_on(serve, monkeypatch):
         m.setattr(serve_loop, "mtp_speculative_stream", broken)
         assert s.post() == (500, {"error": "no memory"})
     assert s.post()[0] == 200
+
+
+def test_mtp_reply_has_no_end_of_turn_token(serve):
+    s = serve()
+    words = s.post()[1]["choices"][0]["message"]["content"].split()
+    s.provider.tokenizer.add_eos_token(words[5])
+    kept = words[: words.index(words[5])]
+    _, reply = s.post(return_token_ids=True)
+    choice = reply["choices"][0]
+    assert choice["finish_reason"] == "stop"
+    assert choice["message"]["content"] == " ".join(kept)
+    # The token itself still counts.
+    assert len(choice["token_ids"]) == reply["usage"]["completion_tokens"] == len(kept) + 1
