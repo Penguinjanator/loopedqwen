@@ -175,6 +175,7 @@ mkdir -p /workspace/loopedqwen/tests /workspace/loopedqwen/runs/v41_progressive 
             "scripts/eval_public_coding.py",
             "scripts/eval_public_mlx_serve.py",
             "scripts/vllm_eval_grid.py",
+            "scripts/run_identity.py",
             "scripts/vllm_eval_v4_six_arm.py",
             "scripts/verify_zero_contamination.py",
             "tests/test_v4_open_channel_parity.py",
