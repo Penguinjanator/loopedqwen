@@ -176,6 +176,9 @@ class FixedResponseGenerator(ResponseGenerator):
             "reasoning_effort": caller_kw.get("reasoning_effort", effort),
         }
         result = super()._tokenize(tokenizer, request, args)
+        if not result[0]:
+            # Raised here it is answered as JSON; from the generation loop it is not.
+            raise ValueError("the prompt is empty")
         remaining = self.model_provider.context - len(result[0])
         if remaining <= 0:
             raise ValueError(
@@ -284,7 +287,10 @@ class BenchmarkAPI(APIHandler):
         def _generate() -> tuple[list[int], str, list[int], float]:
             # Same prompt as on the normal path; also caps args.max_tokens to the context.
             # mlx-lm 0.32.1 and newer return the images of the prompt as a fifth value.
-            prompt_ids, _, _, state = generator._tokenize(tok, request, args)[:4]
+            try:
+                prompt_ids, _, _, state = generator._tokenize(tok, request, args)[:4]
+            except Exception as exc:  # whatever the template raises, the request is at fault
+                raise ValueError(str(exc)) from exc
             num_draft = provider.cli_args.num_draft_tokens
             think_end, think_cap = None, 0
             if args.chat_template_kwargs["enable_thinking"]:

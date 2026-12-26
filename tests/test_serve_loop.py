@@ -247,6 +247,16 @@ def test_mtp_path_reads_the_same_prompt_as_the_normal_path(serve):
     assert status == 400 and "exceeds the served context" in reply["error"]
 
 
+def test_unusable_prompt_is_answered_with_an_error(serve):
+    s = serve()
+    for messages in (None, "hi", ["hi"], []):  # clients repeat a request after a 500
+        status, reply = s.post(messages=messages)
+        assert status == 400 and reply["error"], messages
+    status, reply = s.post("/v1/completions", prompt="")
+    assert status in (400, 404) and "empty" in reply["error"]
+    assert s.post()[0] == 200
+
+
 def test_thinking_leaves_room_for_an_answer(serve):
     # --think-cap defaults to 12000 and --max-tokens to 4096: the cap has to follow the limit.
     s = serve()
