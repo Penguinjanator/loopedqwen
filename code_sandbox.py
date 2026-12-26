@@ -8,8 +8,9 @@ folder, and returns what it printed and how it ended. The program
   * cannot write anywhere but in its own temporary folder, which is deleted afterwards,
   * is stopped at the time limit, at 3 GiB of memory and at 64 MiB per written file.
 
-Linux: seccomp and Landlock (kernel 5.13 or newer); root also changes to a user id of its own,
-which is enough without Landlock, as in a container that forbids it. macOS: ``sandbox-exec``.
+Linux: seccomp and Landlock (kernel 5.13 or newer, and a container that allows it); root also
+changes to a user id of its own. That alone is not enough: files that every user may read, such as
+a clone's .git/config or the command lines in /proc, can hold tokens. macOS: ``sandbox-exec``.
 ``require_sandbox()`` checks all of this with a small program before anything else runs, and
 raises ``SandboxUnavailable`` when the machine cannot do it: untrusted code is then not run.
 
@@ -184,11 +185,7 @@ def _launch(spec):
 
             libc = ctypes.CDLL(None, use_errno=True)
             _prctl(libc, 38, 1)  # PR_SET_NO_NEW_PRIVS: no sudo, and lets a normal user install the rest
-            try:
-                _install_landlock(libc, spec["read"], spec["write"])
-            except OSError:
-                if spec["mode"] == "landlock":
-                    raise
+            _install_landlock(libc, spec["read"], spec["write"])
             if spec["mode"] == "uid":
                 os.setgroups([])
                 os.setresgid(spec["uid"], spec["uid"], spec["uid"])
@@ -399,8 +396,10 @@ def _probe(mode: str) -> str:
 
     given = {"PATH", "HOME", "TMPDIR", "LANG", "LC_CTYPE", "SHLVL", "PWD"} | set(_clean_env(""))
     with tempfile.TemporaryDirectory(prefix="sandbox_probe_") as private, socket.socket() as server:
+        os.chmod(private, 0o755)  # what is closed only by file permissions is not closed
         canary = Path(private, "canary")
         canary.write_text("secret")
+        os.chmod(canary, 0o644)
         server.bind(("127.0.0.1", 0))
         server.listen(1)
         spec = {"canary": str(canary), "port": server.getsockname()[1],
@@ -431,7 +430,7 @@ def require_sandbox() -> str:
                 raise SandboxUnavailable(
                     "Model-written code is only run in a sandbox, and this machine offers none: "
                     + ("; ".join(problems) or f"{sys.platform} is not supported")
-                    + ". It needs macOS, Linux 5.13 or newer with Landlock, or root on Linux."
+                    + ". It needs macOS, or Linux 5.13 or newer with Landlock."
                 )
         return _mode
 

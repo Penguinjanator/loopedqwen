@@ -109,6 +109,17 @@ def test_no_sandbox_means_no_run(monkeypatch, tmp_path):
     assert not (tmp_path / "ran").exists()
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Landlock")
+def test_without_landlock_nothing_runs(monkeypatch, tmp_path):
+    """Another user id alone leaves open what every user may read: a clone's .git/config, /proc/*/cmdline."""
+    broken = tmp_path / "code_sandbox.py"
+    broken.write_text((ROOT / "code_sandbox.py").read_text().replace("_syscall(libc, 444,", "_syscall(libc, 9999,"))
+    monkeypatch.setattr(code_sandbox, "__file__", str(broken))
+    monkeypatch.setattr(code_sandbox, "_mode", None)
+    with pytest.raises(code_sandbox.SandboxUnavailable):
+        code_sandbox.run_python(f"open({str(tmp_path / 'ran')!r}, 'w')")
+
+
 def test_a_leaking_sandbox_is_refused(monkeypatch):
     """The check looks at what a program can really do, not at whether the sandbox started."""
     if not sys.platform.startswith("linux"):
