@@ -297,6 +297,7 @@ def main() -> None:
     out_root.mkdir(parents=True, exist_ok=True)
     T = int(args.T)
 
+    failed = 0
     bench_list = [b.strip() for b in args.benchmarks.split(",") if b.strip()]
     for bname in bench_list:
         use_thinking = bool(args.thinking)
@@ -522,7 +523,12 @@ def main() -> None:
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as ex:
                 futs = [ex.submit(_run_one, i) for i in todo]
                 for fut in concurrent.futures.as_completed(futs):
-                    row = fut.result()
+                    try:
+                        row = fut.result()
+                    except Exception as exc:
+                        failed += 1
+                        print(f"  [{bname}] T={T} one question failed, the others go on: {exc!r}", flush=True)
+                        continue
                     with lock:
                         done[(T, row["i"])] = row
                         fh.write(json.dumps(row) + "\n")
@@ -569,6 +575,9 @@ def main() -> None:
             with out_file.open("a", buffering=1) as fh:
                 fh.write(json.dumps(summary) + "\n")
             print(f"[{bname} FINAL T={T}] {json.dumps(summary)}", flush=True)
+
+    if failed:
+        raise SystemExit(f"{failed} question(s) failed and have no result; the same command asks only those again")
 
 
 if __name__ == "__main__":

@@ -320,3 +320,30 @@ def test_public_serve_resumes_the_same_run_only(aime_table, monkeypatch, tmp_pat
         return len(asked)
 
     assert [run(), run(), run("--max-tokens", "99"), run(model="pack-b"), run()] == [2, 0, 2, 2, 0]
+
+
+def test_public_serve_keeps_the_other_answers_when_one_request_fails(aime_table, monkeypatch, tmp_path):
+    import scripts.eval_public_mlx_serve as module
+
+    broken = {"question 0"}
+    asked = []
+
+    def post(_server, _model, prompt, *_a, **_k):
+        asked.append(prompt)
+        if any(b in prompt for b in broken):
+            raise ConnectionResetError("dropped")
+        return "\\boxed{2}", "stop", 5
+
+    monkeypatch.setattr(module, "require_sandbox", lambda: None)
+    monkeypatch.setattr(module, "_post_chat_completions", post)
+    monkeypatch.setattr(sys, "argv", ["x", "--api", "chat", "--model-id", "m", "--benchmarks", "aime,aime", "--T", "2",
+                                      "--concurrency", "1", "--out", str(tmp_path)])
+    with pytest.raises(SystemExit, match="failed"):
+        module.main()
+    rows = [json.loads(line) for line in (tmp_path / "aime.jsonl").read_text().splitlines()]
+    assert [r["i"] for r in rows] == [1], "no summary, and the answer that was fine is kept"
+    assert len(asked) == 3, "the next benchmark did not start"
+    broken.clear()
+    asked.clear()
+    module.main()
+    assert len(asked) == 1 and _last_summary(tmp_path / "aime.jsonl")["n"] == 2
