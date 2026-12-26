@@ -16,6 +16,7 @@ from runpod_v3_smoke import RunPodUnreachable, gql, terminate_pod
 # even when RunPod's reply with the pod id never arrived.
 RUN_TAG = "r" + secrets.token_hex(4)
 _serial = itertools.count(1)
+_unconfirmed: set[str] = set()  # names of pods that RunPod may still be creating
 
 
 class PodCreateUnknown(Exception):
@@ -43,11 +44,17 @@ def create_pod_once(api_key: str, mutation: str, variables: dict) -> dict:
     name = f"{variables['input']['name']}-{RUN_TAG}-{next(_serial)}"
     variables = {**variables, "input": {**variables["input"], "name": name}}
     error: Exception | None = None
+    _unconfirmed.add(name)
     for _ in range(3):
         try:
-            return gql(api_key, mutation, variables, attempts=1)["podFindAndDeployOnDemand"]
+            pod = gql(api_key, mutation, variables, attempts=1)["podFindAndDeployOnDemand"]
+            _unconfirmed.discard(name)
+            return pod
         except RunPodUnreachable as exc:
             error = exc
+        except RuntimeError:
+            _unconfirmed.discard(name)
+            raise
         print(f"[runpod] No usable reply to the creation of {name} ({error}); looking for the pod...", flush=True)
         for wait in (2, 10, 20):
             time.sleep(wait)
@@ -62,7 +69,9 @@ def create_pod_once(api_key: str, mutation: str, variables: dict) -> dict:
                 for double in found[1:]:
                     terminate_pod(api_key, double["id"])
                 print(f"[runpod] Found {name} as pod {found[0]['id']}; using it.", flush=True)
+                _unconfirmed.discard(name)
                 return found[0]
+    _unconfirmed.discard(name)
     raise RuntimeError(f"RunPod did not create {name}: {error}")
 
 
@@ -161,6 +170,7 @@ class PodGuard:
         for pod in list_pods(self.api_key):
             if f"-{RUN_TAG}-" in (pod.get("name") or ""):
                 self.add(pod["id"])
+                _unconfirmed.discard(pod["name"])
 
     def tidy(self, *in_use: str) -> None:
         """Terminate every pod of this run except those in use."""
@@ -187,17 +197,24 @@ class PodGuard:
                     f"billing. {job} To stop it now: https://console.runpod.io/pods",
                 )
         try:
-            for _ in range(3):
+            # A creation that was cut off may take RunPod a while yet: look for that pod longer.
+            for wait in (4, 10, 20) if _unconfirmed else (4, 4, 4):
                 for pod_id in [p for p in self.pods if p not in self.held]:
                     self.terminate(pod_id)
-                time.sleep(4)
+                time.sleep(wait)
                 try:
                     self._add_strays()
                 except Exception as exc:
                     print(f"[CRITICAL] Could not check that no pod of this run is left: {exc}", flush=True)
                     continue
-                if all(p in self.held for p in self.pods):
+                if not _unconfirmed and all(p in self.held for p in self.pods):
                     break
+            else:  # what the last look has found
+                for pod_id in [p for p in self.pods if p not in self.held]:
+                    self.terminate(pod_id)
+            for name in sorted(_unconfirmed):
+                print(f"[runpod] The creation of {name} was cut off, and no such pod has appeared so far.", flush=True)
+            _unconfirmed.clear()
         finally:
             self.report()
             while self._handlers:

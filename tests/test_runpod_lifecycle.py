@@ -49,6 +49,7 @@ class FakeCloud:
         self.create_faults: list[str] = []  # "lost": pod is created but the reply never arrives
         self.terminate_faults = 0  # number of podTerminate calls that fail
         self.offline = False
+        self.late_pod: tuple[float, dict] | None = None  # when a pod appears that is still being created
         self.on_ssh = lambda cloud, cmd: (0, "")
         self.on_scp = lambda cloud, argv: 0
         self.on_sleep = lambda cloud: None
@@ -56,6 +57,9 @@ class FakeCloud:
     # -- clock ---------------------------------------------------------------
     def sleep(self, seconds: float) -> None:
         self.now += seconds
+        if self.late_pod and self.now >= self.late_pod[0]:
+            self.pods[self.late_pod[1]["id"]] = self.late_pod[1]
+            self.late_pod = None
         self.on_sleep(self)
 
     # -- RunPod GraphQL --------------------------------------------------------
@@ -90,6 +94,10 @@ class FakeCloud:
             if fault == "html":
                 return "<html>502 Bad Gateway</html>"
             if fault == "interrupt":
+                raise KeyboardInterrupt
+            if fault == "interrupt, slow":  # RunPod goes on with the creation for a while
+                del self.pods[pod_id]
+                self.late_pod = (self.now + 25, pod)
                 raise KeyboardInterrupt
             return json.dumps({"data": {"podFindAndDeployOnDemand": pod}})
         if "podTerminate" in query:
@@ -403,6 +411,14 @@ class PodGuardTest(LauncherCase):
                 self.assertEqual(list(self.cloud.pods), left)
                 self.assertIn("Ctrl-C again gives up", out)
                 self.assertEqual("STILL RUNNING AND BILLING" in out, bool(left))
+
+    def test_pod_that_appears_late_after_an_interrupted_creation_is_terminated(self) -> None:
+        self.cloud.create_faults = ["interrupt, slow"]
+        ended, out = self.launch("runpod_v3_train", "--local-out", str(self.tmp / "out"))
+        self.assertIsInstance(ended, KeyboardInterrupt)
+        self.assertIsNone(self.cloud.late_pod)
+        self.assertEqual(self.cloud.pods, {})
+        self.assertNotIn("STILL RUNNING", out)
 
     def test_nohup_keeps_the_launcher_alive_when_the_terminal_closes(self) -> None:
         from runpod_lifecycle import PodGuard
