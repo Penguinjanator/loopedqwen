@@ -65,7 +65,7 @@ def _extract_last_boxed_int(text: str) -> Optional[int]:
 
 
 def verify_rlvr_item(problem: dict, raw_text: str, thinking: bool, timeout_s: float = 3.5) -> Tuple[bool, str]:
-    from code_sandbox import run_python
+    from code_sandbox import run_tests
     from distill_v3_direct import extract_python_code, verify_problem_solution
 
     if thinking:
@@ -92,7 +92,7 @@ def verify_rlvr_item(problem: dict, raw_text: str, thinking: bool, timeout_s: fl
         return False, "empty_code"
 
     if harness == "bugfix":
-        res = run_python(f"{code}\n\n{problem['test_code']}\n", timeout_s=timeout_s)
+        res = run_tests(f"{code}\n\n{problem['test_code']}\n", timeout_s=timeout_s)
         return res.ok, ("ok" if res.ok else res.stopped or "assert_fail")
 
     return verify_problem_solution(problem, code, timeout_s=timeout_s)

@@ -87,19 +87,13 @@ def check_model_code(code: str, tests: str, timeout_s: float = 8.0) -> str:
 
     Returns "ok", or one line on what went wrong.
     """
-    from code_sandbox import run_python
+    from code_sandbox import run_tests
 
-    done = "all tests passed"
     main = (
         "import sys\nsys.path.insert(0, '.')\nimport solution\n"
         "exec(compile(open('tests.py', encoding='utf-8').read(), 'tests.py', 'exec'), vars(solution))\n"
-        f"print({done!r})\n"
     )
-    res = run_python(main, files={"solution.py": code, "tests.py": tests}, timeout_s=timeout_s)
-    if not res.ok:
-        return res.reason
-    # code that ends the program itself also returns 0
-    return "ok" if res.stdout.endswith(f"{done}\n") else "ended before the tests"
+    return run_tests(main, files={"solution.py": code, "tests.py": tests}, timeout_s=timeout_s).reason
 
 
 def _verify_pair(buggy: str, gold: str, tests: str) -> None:

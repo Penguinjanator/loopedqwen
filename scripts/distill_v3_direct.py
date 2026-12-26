@@ -47,7 +47,7 @@ from build_v3_dataset import (
     discover_parquet_urls,
     download_cached,
 )
-from code_sandbox import require_sandbox, run_python
+from code_sandbox import require_sandbox, run_tests
 
 PY_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
@@ -92,7 +92,7 @@ def verify_problem_solution(problem: dict, code: str, timeout_s: float = 4.0) ->
         )
     else:  # mbpp
         script = f"{problem.get('prefix_code', '')}\n\n{code}\n\n{problem['test_code']}\n"
-    res = run_python(script, files=files, timeout_s=timeout_s)
+    res = run_tests(script, files=files, timeout_s=timeout_s)
     return res.ok, res.reason
 
 

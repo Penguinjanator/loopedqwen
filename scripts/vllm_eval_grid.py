@@ -35,7 +35,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "vllm_looped_qwen38"))
 
 import pyarrow.parquet as pq
-from code_sandbox import require_sandbox, run_python
+from code_sandbox import require_sandbox, run_tests
 from scripts.eval_public_coding import (
     answer_text,
     build_aime_prompt,
@@ -93,7 +93,7 @@ def grade_humanevalfix(item: dict, code: Optional[str], timeout_s: float = 8.0) 
         )
     else:
         full_src = setup + "\n" + item["declaration"] + code + "\n\n" + item["test"] + "\n"
-    return run_python(full_src, timeout_s=timeout_s).ok
+    return run_tests(full_src, timeout_s=timeout_s).ok
 
 
 def build_mmlu_pro_prompt(item: dict) -> str:

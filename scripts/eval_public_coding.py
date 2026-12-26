@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT))
 
 import pyarrow.parquet as pq
 
-from code_sandbox import require_sandbox, run_python
+from code_sandbox import require_sandbox, run_python, run_tests
 from scripts.run_identity import GRADING, TRUST_UNRECORDED_HELP, checkpoint_id, content_id, is_of_run
 
 CODE_BLOCK_RE = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL)
@@ -77,7 +77,7 @@ def grade_humaneval_plus(item: dict, code: Optional[str], timeout_s: float = 8.0
         )
     else:
         full_src = item["prompt"] + code + "\n\n" + item["test"] + f"\ncheck({ep})\n"
-    return run_python(full_src, timeout_s=timeout_s).ok
+    return run_tests(full_src, timeout_s=timeout_s).ok
 
 
 class _PlainUnpickler(pickle.Unpickler):
@@ -133,7 +133,7 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
             + "    if isinstance(_got, tuple): _got = list(_got)\n"
             + "    assert _got == _exp, f'{_got!r} != {_exp!r}'\n"
         )
-        return run_python(runner, stdin=json.dumps(tests), timeout_s=timeout_s).ok
+        return run_tests(runner, stdin=json.dumps(tests), timeout_s=timeout_s).ok
 
     # stdin/stdout test execution (all public+private cases)
     source = LCB_IMPORTS + code + "\n"

@@ -42,6 +42,16 @@ def test_large_test_source_does_not_fail_a_correct_answer(padding):
     assert not grade_humanevalfix(fix, BAD)
 
 
+@pytest.fixture
+def mini(monkeypatch):
+    """The Mac mini script has graders of its own. It loads a macOS library that is not needed here."""
+    import ctypes
+    import importlib
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: None)
+    return importlib.import_module("scripts.eval_bonsai_comparative_mini")
+
+
 def _lcb(tests, **meta):
     return {"public_test_cases": json.dumps(tests), "private_test_cases": "[]", "metadata": json.dumps(meta)}
 
@@ -55,6 +65,31 @@ def test_livecodebench_grades_both_kinds_of_problem():
     call = _lcb([{"input": "2\n3", "output": "5", "testtype": "functional"}], func_name="add")
     assert coding.grade_livecodebench(call, "class Solution:\n    def add(self, a, b):\n        return a + b")
     assert not coding.grade_livecodebench(call, "class Solution:\n    def add(self, a, b):\n        return a")
+
+
+@pytest.mark.parametrize("code", [
+    "import sys\n" + BAD + "sys.exit()\n",
+    "import os\n" + BAD + "print('tests done')\nos._exit(0)\n",
+    "import os\ndef add(a, b):\n    os._exit(0)\n",
+], ids=["exit", "_exit", "exit in the function"])
+def test_an_answer_that_ends_before_the_tests_has_not_passed(code, mini):
+    from scripts.distill_v3_direct import verify_problem_solution
+    from scripts.train_v3_rlvr import verify_rlvr_item
+
+    fenced = f"```python\n{code}```"
+    he = {"entry_point": "add", "prompt": "def add(a, b):\n", "test": CHECK}
+    call = _lcb([{"input": "2\n3", "output": "5", "testtype": "functional"}], func_name="add")
+    assert not coding.grade_humaneval_plus(he, code)
+    assert not mini.grade_humaneval_plus(he, fenced)
+    assert not grade_mbpp_plus({"test": "assert add(2, 3) == 5"}, code)
+    assert not grade_humanevalfix({"entry_point": "add", "test": CHECK + "check(add)"}, code)
+    assert not coding.grade_livecodebench(call, code)
+    assert not mini.grade_livecodebench(call, fenced)
+    for problem in ({"harness": "mbpp", "test_code": "assert add(2, 3) == 5"},
+                    {"harness": "leetcode", "test_code": CHECK, "entry_point": "add"},
+                    {"harness": "kodcode", "test_code": "from solution import add\ndef test_a():\n    assert add(2, 3) == 5\n"}):
+        assert verify_problem_solution(problem, code) == (False, "ended before the tests")
+    assert not verify_rlvr_item({"harness": "bugfix", "test_code": "assert add(2, 3) == 5"}, fenced, False)[0]
 
 
 def test_endless_answer_fails():
@@ -112,16 +147,6 @@ def test_answers_are_graded_in_the_sandbox(attack, tmp_path, monkeypatch):
     call = _lcb([{"input": "2\n3", "output": "5", "testtype": "functional"}], func_name="add")
     assert coding.grade_livecodebench(call, GOOD)
     assert not coding.grade_livecodebench(call, code)
-
-
-@pytest.fixture
-def mini(monkeypatch):
-    """The Mac mini script has graders of its own. It loads a macOS library that is not needed here."""
-    import ctypes
-    import importlib
-
-    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: None)
-    return importlib.import_module("scripts.eval_bonsai_comparative_mini")
 
 
 def test_mac_mini_script_grades_in_the_sandbox(mini, monkeypatch):

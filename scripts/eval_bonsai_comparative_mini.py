@@ -31,7 +31,7 @@ from typing import Any, Optional
 
 # `code_sandbox.py` lies at the top of the repository; on a machine without it, copy it beside this file
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
-from code_sandbox import require_sandbox, run_python
+from code_sandbox import require_sandbox, run_python, run_tests
 
 _LIBSYS = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
 
@@ -102,7 +102,7 @@ def grade_humaneval_plus(item: dict, content: str, timeout_s: float = 8.0) -> bo
         )
     else:
         full_src = item["prompt"] + code + "\n\n" + item["test"] + f"\ncheck({ep})\n"
-    return run_python(full_src, timeout_s=timeout_s).ok
+    return run_tests(full_src, timeout_s=timeout_s).ok
 
 
 class _PlainUnpickler(pickle.Unpickler):
@@ -154,7 +154,7 @@ def grade_livecodebench(item: dict, content: str, timeout_s: float = 12.0) -> bo
             + "    if isinstance(_got, tuple): _got = list(_got)\n"
             + "    if _got != _exp: raise AssertionError((_got, _exp))\n"
         )
-        return run_python(runner, stdin=json.dumps(tests), timeout_s=timeout_s).ok
+        return run_tests(runner, stdin=json.dumps(tests), timeout_s=timeout_s).ok
     # stdin/stdout test runner
     for t in tests:
         res = run_python(LCB_IMPORTS + code, stdin=str(t["input"]), timeout_s=4.0)

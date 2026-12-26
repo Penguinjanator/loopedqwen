@@ -237,7 +237,7 @@ class SandboxResult(NamedTuple):
     returncode: Optional[int]  # None when the program was stopped at a limit
     stdout: str
     stderr: str
-    stopped: str  # "", "timeout", "memory", "threads" or "disk"
+    stopped: str  # "", "timeout", "memory", "threads" or "disk"; from run_tests also "ended before the tests"
     seconds: float  # without the time the sandbox needs to start
 
     @property
@@ -511,3 +511,20 @@ def run_python(
 ) -> SandboxResult:
     """Run ``source`` as ``main.py`` beside ``files``. Raises SandboxUnavailable, never runs it unconfined."""
     return _run(require_sandbox(), source, stdin, timeout_s, files or {})
+
+
+def run_tests(
+    source: str, *, stdin: str = "", timeout_s: float = 8.0, files: Optional[Dict[str, str]] = None
+) -> SandboxResult:
+    """``run_python`` for a program that ends with the tests of an answer.
+
+    An answer that ends the program itself (``sys.exit()``) also leaves return code 0, before any
+    test ran. So the result is ok only if the last line was reached. This does not stop an answer
+    that looks for the tests in its own process and changes them.
+    """
+    done = f"tests done {random.SystemRandom().getrandbits(128):032x}"
+    source += f"\n__import__('os').write(1, b'\\n{done}\\n')\n"
+    res = run_python(source, stdin=stdin, timeout_s=timeout_s, files=files)
+    if f"\n{done}\n" in res.stdout:
+        return res._replace(stdout=res.stdout.replace(f"\n{done}\n", "", 1))
+    return res._replace(returncode=None, stopped="ended before the tests") if res.ok else res

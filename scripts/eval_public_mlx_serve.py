@@ -32,7 +32,7 @@ sys.path.insert(0, str(ROOT))
 import pyarrow.parquet as pq
 from transformers import AutoTokenizer
 
-from code_sandbox import require_sandbox, run_python
+from code_sandbox import require_sandbox, run_tests
 
 from scripts.eval_public_coding import (
     build_aime_prompt,
@@ -71,7 +71,7 @@ def grade_mbpp_plus(item: dict, code: Optional[str], timeout_s: float = 10.0) ->
         + item["test"]
         + "\n"
     )
-    return run_python(full_src, timeout_s=timeout_s).ok
+    return run_tests(full_src, timeout_s=timeout_s).ok
 
 
 def build_gpqa_prompt(item: dict) -> str:
