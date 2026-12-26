@@ -51,6 +51,7 @@ class FakeCloud:
         self.terminate_faults = 0  # number of podTerminate calls that fail
         self.offline = False
         self.late_pod: tuple[float, dict] | None = None  # when a pod appears that is still being created
+        self.blips: list[dict | None] = []  # wrong answers to "is this pod alive?"
         self.on_ssh = lambda cloud, cmd: (0, "")
         self.on_scp = lambda cloud, argv: 0
         self.on_sleep = lambda cloud: None
@@ -114,6 +115,8 @@ class FakeCloud:
             )
         if "pod(input" in query:
             pod = self.pods.get(variables["id"])
+            if self.blips and "ports" not in query:  # not the wait for ssh
+                return json.dumps({"data": {"pod": self.blips.pop(0)}})
             if pod:
                 port = {"ip": "192.0.2.1", "isIpPublic": True, "privatePort": 22, "publicPort": 2222, "type": "tcp"}
                 pod = {**pod, "runtime": {"uptimeInSeconds": 9, "ports": [port]}}
@@ -829,6 +832,19 @@ class EndOfJobChecks:
         self.assertNotEqual(ended, 0)
         self.assertEqual(self.cloud.pods, {})
         self.assertIn("could not upload its results", out)
+
+    def test_one_wrong_answer_about_the_pod_does_not_end_the_job(self) -> None:
+        for blip in (None, {"id": "pod1", "desiredStatus": "RUNNING", "runtime": None}):
+            with self.subTest(blip):
+
+                def state(cloud, t, blip=blip):
+                    if 500 < t < 600:
+                        cloud.blips = [blip]
+                    return "DONE:0" if t > 3000 else "working"
+
+                ended, _ = self.run_launcher(state)
+                self.assertEqual(ended, 0)
+                self.assertGreater(self.cloud.now - self.launched_at, 3000)
 
     def test_pod_that_vanished_is_not_a_success(self) -> None:
         def vanish(cloud, _t):

@@ -86,10 +86,17 @@ def create_train_pod(
 
 
 def pod_is_alive(api_key: str, pod_id: str) -> bool:
+    """False only after two empty answers in a row: the launcher drops the pod then."""
+    empty = 0
     for attempt in range(6):
         try:
             res = gql(api_key, "query($id: String!) { pod(input: {podId: $id}) { id desiredStatus } }", {"id": pod_id})
-            return bool(res.get("pod"))
+            if res.get("pod"):
+                return True
+            empty += 1
+            if empty == 2:
+                return False
+            time.sleep(10)
         except Exception as exc:
             msg = str(exc)
             if "POD_NOT_FOUND" in msg or "not found" in msg.lower():

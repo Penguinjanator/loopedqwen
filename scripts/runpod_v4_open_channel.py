@@ -60,7 +60,9 @@ from runpod_v3_train import create_train_pod
 
 
 def pod_is_running(api_key: str, pod_id: str) -> tuple[bool, bool]:
-    """Return (exists, is_running_with_runtime)."""
+    """Return (exists, is_running_with_runtime). Anything but "running" is asked twice: the launchers
+    terminate the pod then, and RunPod reports `runtime: null` for a moment now and then."""
+    doubts = 0
     for attempt in range(5):
         try:
             res = gql(
@@ -69,10 +71,11 @@ def pod_is_running(api_key: str, pod_id: str) -> tuple[bool, bool]:
                 {"id": pod_id},
             )
             p = res.get("pod")
-            if not p:
-                return False, False
-            running = (p.get("desiredStatus") == "RUNNING") and (p.get("runtime") is not None)
-            return True, running
+            running = bool(p) and p.get("desiredStatus") == "RUNNING" and p.get("runtime") is not None
+            doubts += 1
+            if running or doubts == 2:
+                return bool(p), running
+            time.sleep(10)
         except Exception as exc:
             msg = str(exc)
             if "POD_NOT_FOUND" in msg or "not found" in msg.lower():
