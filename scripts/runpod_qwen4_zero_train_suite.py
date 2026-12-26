@@ -587,6 +587,7 @@ def pull_final_results(pods: PodGuard, pod_id: str, host: str, port: int, local_
             host, port, local_out, tar_s=min(600, left), scp_s=min(900, left), extract_s=min(300, left)
         ):
             pods.release(pod_id)
+            pods.running.pop(pod_id, None)
             return True
         try:
             if all(p["id"] != pod_id for p in list_my_pods(pods.api_key)):
@@ -826,6 +827,10 @@ def main() -> None:
         assert ssh_run(host, port, launch_cmd, timeout_s=30) == 0, "Failed launching remote suite"
         print(f"[{now_jst_str()}] Remote suite launched! Starting 45s budget watchdog + incremental sync...", flush=True)
 
+        pods.running[pod_id] = (
+            f"It terminates itself {POD_WAIT_SECS // 60} minutes after the end of the suite and uploads nothing. "
+            f"Copy the results before: scp -r -P {port} root@{host}:/workspace/results_zero_train ."
+        )
         last_sync = 0.0
         suite_exit_code = 0
         while True:

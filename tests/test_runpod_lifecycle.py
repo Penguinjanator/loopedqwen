@@ -147,6 +147,8 @@ class LauncherCase(unittest.TestCase):
         (self.tmp / ".ssh").mkdir()
         (self.tmp / ".ssh/id_ed25519.pub").write_text("ssh-ed25519 AAAA test\n")
         self.cloud = FakeCloud()
+        for signum in (signal.SIGTERM, signal.SIGHUP):  # as in a terminal, however the tests were started
+            self.addCleanup(signal.signal, signum, signal.signal(signum, signal.SIG_DFL))
         env = {"HOME": str(self.tmp), "RUNPOD_API_KEY": API_KEY, "HF_TOKEN": HF_TOKEN, "GITHUB_TOKEN": GH_TOKEN}
         for patch in (
             mock.patch.dict(os.environ, env),
@@ -159,13 +161,15 @@ class LauncherCase(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
+    stdout: io.StringIO | None = None  # another output than a new StringIO
+
     def launch(self, module: str, *argv: str) -> tuple[object, str]:
         """Run a launcher's main(); return how it ended (exit code or exception) and its output."""
         mod = importlib.import_module(module)
         hub = types.ModuleType("huggingface_hub")
         hub.snapshot_download = lambda **_kw: str(self.tmp)
         no_hub = mock.patch.dict(sys.modules, {"huggingface_hub": hub})
-        out = io.StringIO()
+        out = self.stdout or io.StringIO()
         ended: object = 0
         with no_hub, mock.patch.object(sys, "argv", [module, *argv]), contextlib.redirect_stdout(out):
             try:
@@ -293,6 +297,17 @@ def _ctrl_c(_cloud, _cmd):
     raise KeyboardInterrupt
 
 
+class DeadPipe(io.StringIO):
+    """What is left of the standard output in `launcher | tee log` once Ctrl-C has ended tee."""
+
+    dead = False
+
+    def write(self, text: str) -> int:
+        if self.dead:
+            raise BrokenPipeError(32, "Broken pipe")
+        return super().write(text)
+
+
 class OrphanPodCase(LauncherCase):
     """No pod may outlive a launcher that is interrupted, or that could not terminate a rejected pod."""
 
@@ -301,6 +316,34 @@ class OrphanPodCase(LauncherCase):
         with self.subTest("Ctrl-C during the preflight"):
             self.cloud.on_ssh = _ctrl_c
             ended, _ = self.launch(module, *argv)
+            self.assertIsInstance(ended, KeyboardInterrupt)
+            self.assertTrue(self.cloud.created)
+            self.assertEqual(self.cloud.pods, {})
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(f"{signum.name} during the preflight"):
+                self.cloud.created.clear()
+
+                def stop(_cloud, _cmd, signum=signum):
+                    os.kill(os.getpid(), signum)
+                    raise AssertionError("not stopped by the signal")
+
+                self.cloud.on_ssh = stop
+                ended, _ = self.launch(module, *argv)
+                self.assertEqual(ended, 128 + signum)
+                self.assertTrue(self.cloud.created)
+                self.assertEqual(self.cloud.pods, {})
+                self.assertEqual(signal.getsignal(signum), signal.SIG_DFL)
+        with self.subTest("Ctrl-C ends `| tee log` as well, so nothing can be printed any more"):
+            self.cloud.created.clear()
+            self.stdout = DeadPipe()
+
+            def ctrl_c_with_tee(cloud, cmd):
+                self.stdout.dead = True
+                _ctrl_c(cloud, cmd)
+
+            self.cloud.on_ssh = ctrl_c_with_tee
+            ended, _ = self.launch(module, *argv)
+            self.stdout = None
             self.assertIsInstance(ended, KeyboardInterrupt)
             self.assertTrue(self.cloud.created)
             self.assertEqual(self.cloud.pods, {})
@@ -341,6 +384,34 @@ class PodGuardTest(LauncherCase):
             print("download finished")
             self.assertNotEqual(pods.exit_code(0), 0)
         self.assertRegex(out.getvalue().splitlines()[-1], "podX is STILL RUNNING AND BILLING")
+
+    def test_second_ctrl_c_does_not_stop_the_clean_up_but_a_third_does(self) -> None:
+        def ctrl_c(cloud):
+            if cloud.presses:
+                cloud.presses -= 1
+                os.kill(os.getpid(), signal.SIGINT)
+
+        for presses, left in ((1, []), (2, ["pod1"])):
+            with self.subTest(presses=presses):
+                self.cloud.pods.clear()
+                self.cloud.created.clear()
+                self.cloud.terminate_faults, self.cloud.presses = 3, presses
+                self.cloud.on_ssh, self.cloud.on_sleep = _ctrl_c, ctrl_c
+                self.cloud.create_faults = ["interrupt"]  # so that nothing sleeps before the clean-up
+                ended, out = self.launch("runpod_v3_train", "--local-out", str(self.tmp / "out"))
+                self.assertIsInstance(ended, KeyboardInterrupt)
+                self.assertEqual(list(self.cloud.pods), left)
+                self.assertIn("Ctrl-C again gives up", out)
+                self.assertEqual("STILL RUNNING AND BILLING" in out, bool(left))
+
+    def test_nohup_keeps_the_launcher_alive_when_the_terminal_closes(self) -> None:
+        from runpod_lifecycle import PodGuard
+
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        with contextlib.redirect_stdout(io.StringIO()):
+            pods = PodGuard(API_KEY)
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            pods.close()
 
     def test_pods_of_other_runs_are_left_alone(self) -> None:
         from runpod_lifecycle import PodGuard
@@ -432,6 +503,13 @@ class GridOrphanTest(OrphanPodCase):
 
 
 class SmokeOrphanTest(LauncherCase):
+    def test_closed_terminal(self) -> None:
+        self.cloud.on_ssh = lambda _cloud, _cmd: (os.kill(os.getpid(), signal.SIGHUP), "")
+        ended, _ = self.launch("runpod_v3_smoke")
+        self.assertEqual(ended, 128 + signal.SIGHUP)
+        self.assertTrue(self.cloud.created)
+        self.assertEqual(self.cloud.pods, {})
+
     def test_ctrl_c_while_the_creation_request_is_in_flight(self) -> None:
         self.cloud.create_faults = ["interrupt"]
         ended, _ = self.launch("runpod_v3_smoke")
@@ -661,6 +739,19 @@ class EndOfJobChecks:
         self.assertIsInstance(ended, KeyboardInterrupt)
         self.assertEqual(list(self.cloud.pods), ["pod1"])
         self.assertRegex("\n".join(out.splitlines()[-2:]), r"NOT uploaded and exist only on pod pod1.* scp -r -P 2222 root@192.0.2.1")
+
+    def test_signal_leaves_a_running_job_to_the_pod_and_ctrl_c_ends_it_loudly(self) -> None:
+        def stop(_cloud, _t):
+            os.kill(os.getpid(), signal.SIGHUP)
+
+        ended, out = self.run_launcher(stop)
+        self.assertEqual(ended, 128 + signal.SIGHUP)
+        self.assertEqual(list(self.cloud.pods), ["pod1"])
+        self.assertRegex(out, r"stopped by SIGHUP, but pod pod1 goes on and is billing\. .*terminates itself")
+        ended, out = self.run_launcher(lambda _cloud, _t: _ctrl_c(None, None))
+        self.assertIsInstance(ended, KeyboardInterrupt)
+        self.assertEqual(self.cloud.pods, {})
+        self.assertIn("The job on pod pod1 was still running: what it had not saved yet is lost", out)
 
     def test_lost_results_are_never_a_success(self) -> None:
         ended, out = self.run_launcher(lambda _cloud, _t: "DONE:0\nUPLOAD_FAILED:-5")
@@ -907,6 +998,7 @@ class ZeroTrainFinalSyncTest(ZeroTrainCase, RemoteJobCase):
         self.unpack_rc = 0
         self.suite_rc = "0"
         self.launched_at = None
+        self.during_suite = lambda: None
         self.cloud.on_ssh, self.cloud.on_scp = self.on_ssh, self.on_scp
         run = self.cloud._run
         self.cloud._run = lambda argv, timeout: self.unpack() if argv[0] == "tar" else run(argv, timeout)
@@ -918,6 +1010,7 @@ class ZeroTrainFinalSyncTest(ZeroTrainCase, RemoteJobCase):
         if "LAUNCHED_PID" in cmd:
             self.launched_at = cloud.now
         elif "test -f /workspace/results_zero_train/suite.rc" in cmd:
+            self.during_suite()
             return (0 if self.since_end() >= 0 else 1), ""
         elif "tar -C /workspace" in cmd:
             self.tar_cmd = cmd
@@ -990,6 +1083,13 @@ class ZeroTrainFinalSyncTest(ZeroTrainCase, RemoteJobCase):
         self.assertIsInstance(ended, KeyboardInterrupt)
         self.assertEqual(len(self.cloud.pods), 1)
         self.assertRegex(out.splitlines()[-1], r"not pulled yet.*scp -r -P 2222 root@192.0.2.1")
+
+    def test_signal_during_the_suite_leaves_it_to_the_pod(self) -> None:
+        self.during_suite = lambda: os.kill(os.getpid(), signal.SIGTERM)
+        ended, out = self.run_suite()
+        self.assertEqual(ended, 128 + signal.SIGTERM)
+        self.assertEqual(len(self.cloud.pods), 1)
+        self.assertRegex(out, r"goes on and is billing.*Copy the results before: scp -r -P 2222 root@192.0.2.1")
 
     def test_remote_tar_reports_whether_it_worked(self) -> None:
         self.run_suite()

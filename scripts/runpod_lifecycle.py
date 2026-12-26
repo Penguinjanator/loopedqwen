@@ -1,10 +1,13 @@
 """Shared pod life cycle for the RunPod launchers: no pod is billed unnoticed, no result is lost."""
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import re
 import secrets
+import signal
+import sys
 import time
 
 from runpod_v3_smoke import RunPodUnreachable, gql, terminate_pod
@@ -63,23 +66,73 @@ def create_pod_once(api_key: str, mutation: str, variables: dict) -> dict:
     raise RuntimeError(f"RunPod did not create {name}: {error}")
 
 
+class _LastingOutput:
+    """A sys.stdout whose reader may disappear: after Ctrl-C in `launcher | tee log`, or in a closed
+    terminal, print() would raise before the pod is terminated."""
+
+    def __init__(self, stream) -> None:
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        with contextlib.suppress(OSError, ValueError):
+            self._stream.write(text)
+        return len(text)
+
+    def flush(self) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            self._stream.flush()
+
+    def __getattr__(self, name: str):
+        return getattr(self._stream, name)
+
+
 class PodGuard:
     """Knows every pod a launcher created, from the moment of creation.
 
     A pod leaves the guard only when RunPod confirmed that it is gone. close() belongs in the
     launcher's outer `finally:` and terminates whatever is left, also after Ctrl-C.
+
+    SIGTERM and SIGHUP (a closed terminal) end the launcher through that `finally:` too, but leave
+    a pod alone whose job is running: it terminates itself. Under nohup SIGHUP stays ignored.
     """
 
     def __init__(self, api_key: str) -> None:
         self.api_key = api_key
         self.pods: list[str] = []
         self.held: dict[str, str] = {}  # pods that are left alone on purpose, and why
+        self.running: dict[str, str] = {}  # pods with a job, and what it does without this launcher
+        self._stopped_by = ""
+        self._warned = False
+        self._handlers: dict[int, object] = {}
+        if not isinstance(sys.stdout, _LastingOutput):
+            sys.stdout = _LastingOutput(sys.stdout)
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(signum) == signal.SIG_DFL:
+                self._handle(signum, self._stop)
+
+    def _handle(self, signum: int, handler) -> None:
+        with contextlib.suppress(ValueError):  # not in the main thread
+            old = signal.signal(signum, handler)
+            self._handlers.setdefault(signum, old)
+
+    def _stop(self, signum: int, _frame) -> None:
+        for each in (signal.SIGTERM, signal.SIGHUP):  # a closed terminal sends SIGHUP more than once
+            self._handle(each, signal.SIG_IGN)
+        self._stopped_by = signal.Signals(signum).name
+        raise SystemExit(128 + signum)
+
+    def _ctrl_c_while_closing(self, _signum: int, _frame) -> None:
+        if self._warned:
+            raise KeyboardInterrupt
+        self._warned = True
+        print("[runpod] Still terminating pods. Ctrl-C again gives up, and they go on billing.", flush=True)
 
     def add(self, pod_id: str) -> None:
         if pod_id not in self.pods:
             self.pods.append(pod_id)
 
     def forget(self, pod_id: str) -> None:
+        self.running.pop(pod_id, None)
         if pod_id in self.pods:
             self.pods.remove(pod_id)
 
@@ -93,6 +146,8 @@ class PodGuard:
 
     def terminate(self, pod_id: str) -> bool:
         """Terminate a pod; a failure is reported and tried again by tidy() and close()."""
+        if self.running.pop(pod_id, None):
+            print(f"[WARNING] The job on pod {pod_id} was still running: what it had not saved yet is lost.", flush=True)
         try:
             terminate_pod(self.api_key, pod_id)
         except Exception as exc:
@@ -119,6 +174,18 @@ class PodGuard:
     def close(self) -> None:
         """Terminate every pod of this run that is not on hold, check that they are gone, and
         say so if one is not."""
+        self._handle(signal.SIGINT, self._ctrl_c_while_closing)
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            self._handle(signum, signal.SIG_IGN)
+        if self._stopped_by:
+            for pod_id, job in self.running.items():
+                if pod_id in self.held:
+                    continue
+                self.hold(
+                    pod_id,
+                    f"[WARNING] This launcher was stopped by {self._stopped_by}, but pod {pod_id} goes on and is "
+                    f"billing. {job} To stop it now: https://console.runpod.io/pods",
+                )
         try:
             for _ in range(3):
                 for pod_id in [p for p in self.pods if p not in self.held]:
@@ -133,6 +200,8 @@ class PodGuard:
                     break
         finally:
             self.report()
+            while self._handlers:
+                signal.signal(*self._handlers.popitem())
 
     def report(self) -> None:
         for pod_id in self.pods:
@@ -307,6 +376,7 @@ class JobWatch:
         self.deadline = time.time() + max_secs + UPLOAD_SECS + READ_SECS + SLACK_SECS
         self.late_polls = 0
         self.holding = False
+        pods.running[pod_id] = f"The pod uploads the results of {job} to Hugging Face and then terminates itself."
 
     def polls(self, every: int):
         """Sleep and yield until the job is overdue, then let go of the pod."""
@@ -341,6 +411,8 @@ class JobWatch:
         """The job's exit code once the pod may be terminated, else None."""
         state = dict(re.findall(r"^(DONE|UPLOAD_FAILED):(-?\d+)\s*$", out, re.M))
         rc = int(state["DONE"]) if "DONE" in state else None
+        if rc is not None:
+            self.pods.running.pop(self.pod_id, None)
         if "UPLOAD_FAILED" not in state:
             if self.holding:
                 print(f"[runpod] Pod {self.pod_id} has uploaded its results after all.", flush=True)
