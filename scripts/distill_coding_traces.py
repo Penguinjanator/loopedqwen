@@ -544,6 +544,7 @@ def _run_mtp_engine(
                     think_cap=eff_think_cap,
                     stats_out=stats,
                 )
+                if s.token not in eos_ids
             ]
         else:
             out_ids = _decode_pipelined_fallback(

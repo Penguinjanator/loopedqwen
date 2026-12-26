@@ -309,6 +309,8 @@ def main():
                         think_cap=args.think_cap if args.thinking else None,
                     )
                     finish = stats.finish_reason
+                    if out_ids and out_ids[-1] in eos_ids:
+                        out_ids.pop()  # decode_standard leaves the end token out as well
                     accept_rates.append(stats.acceptance_rate)
                 else:
                     out_ids, finish, stats = decode_standard(
