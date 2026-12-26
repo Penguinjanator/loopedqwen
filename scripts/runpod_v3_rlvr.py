@@ -8,7 +8,7 @@ rollout generation runs at `1,200+ tok/s` in a clean subprocess before MLX-CUDA 
 250 GSPO + T=1 KL + LoopMTP steps + 400 MTP drafter alignment steps.
 
 Enforces dual kill-switches (`trap self_terminate EXIT` inside the pod + local
-`finally:` `terminate_pod`) so zero idle GPU billing can ever occur.
+`finally:` `PodGuard`) so zero idle GPU billing can ever occur.
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from runpod_lifecycle import PodGuard
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     gql,
@@ -26,7 +27,6 @@ from runpod_v3_smoke import (
     read_hf_token,
     read_runpod_key,
     ssh_run,
-    terminate_pod,
     wait_for_ssh,
 )
 from runpod_v3_train import create_train_pod, pod_is_alive
@@ -65,6 +65,7 @@ def main() -> None:
     port = 0
     rc = 1
     t_start = time.time()
+    pods = PodGuard(api_key)
 
     try:
         for gpu_type, cloud_type in candidates:
@@ -85,6 +86,7 @@ def main() -> None:
                     continue
                 raise
 
+            pods.add(cand_id)
             print(f"[rlvr] Probing MLX-CUDA on {cand_id} ({gpu_type}, {cloud_type})...", flush=True)
             try:
                 cand_host, cand_port = wait_for_ssh(api_key, cand_id, timeout_s=300)
@@ -103,16 +105,14 @@ def main() -> None:
                 if ok:
                     pod_id, host, port = cand_id, cand_host, cand_port
                     break
-                terminate_pod(api_key, cand_id)
+                pods.terminate(cand_id)
             except Exception as exc:
                 print(f"[rlvr] Preflight failed on {cand_id} ({exc}); terminating...", flush=True)
-                try:
-                    terminate_pod(api_key, cand_id)
-                except Exception:
-                    pass
+                pods.terminate(cand_id)
 
         if not pod_id:
             raise RuntimeError("No healthy MLX-CUDA GPU booted on RunPod")
+        pods.tidy(pod_id)
 
         max_secs = int(args.max_hours * 3600)
         mtp_only_flag = "1" if args.mtp_only else "0"
@@ -257,7 +257,7 @@ echo "================ ALL STAGE 2 RLVR + STAGE 3 MTP COMPLETE ================"
             time.sleep(45)
             if not pod_is_alive(api_key, pod_id):
                 print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} self-terminated cleanly!", flush=True)
-                pod_id = ""
+                pods.forget(pod_id)
                 rc = 0
                 break
             try:
@@ -285,11 +285,7 @@ echo "================ ALL STAGE 2 RLVR + STAGE 3 MTP COMPLETE ================"
                 rc = done_rc
                 break
     finally:
-        if pod_id and pod_is_alive(api_key, pod_id):
-            try:
-                terminate_pod(api_key, pod_id)
-            except Exception as exc:
-                print(f"[CRITICAL] Failed terminating {pod_id}: {exc}", flush=True)
+        pods.close()
 
     local_out = Path(args.local_out)
     local_out.mkdir(parents=True, exist_ok=True)
@@ -298,7 +294,7 @@ echo "================ ALL STAGE 2 RLVR + STAGE 3 MTP COMPLETE ================"
         f"from huggingface_hub import snapshot_download; "
         f"snapshot_download(repo_id='{args.hf_repo}', allow_patterns=['v3_runs/stage2_rlvr/*', 'v3_runs/drafter_final/*'], local_dir='{local_out}')"
     ])
-    sys.exit(rc)
+    sys.exit(pods.exit_code(rc))
 
 
 if __name__ == "__main__":

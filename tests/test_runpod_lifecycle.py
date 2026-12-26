@@ -324,5 +324,10 @@ class Qwen4OrphanTest(OrphanPodCase):
         self.check_no_orphans("runpod_qwen4_35b_smart")
 
 
+class RlvrOrphanTest(OrphanPodCase):
+    def test_no_orphans(self) -> None:
+        self.check_no_orphans("runpod_v3_rlvr")
+
+
 if __name__ == "__main__":
     unittest.main()
