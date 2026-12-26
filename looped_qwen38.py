@@ -1688,10 +1688,15 @@ class LoopedQwen38(nn.Module):
         )
         return any(part in key for part in no_wd_Parts)
 
-    def save_adapters(self, path: str, extra: Optional[dict] = None):
+    def save_adapters(self, path: str, extra: Optional[dict] = None, keys: Optional[Sequence[str]] = None):
+        """Save the trainable parameters, or those named in ``keys`` even if they are frozen."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        mx.save_safetensors(str(path), self.trainable_state())
+        state = self.trainable_state()
+        if keys is not None:
+            params = dict(tree_flatten(self.parameters()))
+            state = {k: params[k] for k in keys}
+        mx.save_safetensors(str(path), state)
         meta = {"version": 2, "loop_config": asdict(self.cfg)}
         if extra:
             meta.update(extra)

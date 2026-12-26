@@ -190,6 +190,7 @@ def main():
 
     model = LoopedQwen38(base, cfg)
     model.load_adapters(args.checkpoint, strict=False)
+    adapter_keys = list(model.trainable_state())  # the loop adapter and all tap bridges
     model.freeze()
     model.eval()
 
@@ -361,7 +362,12 @@ def main():
                 print(f"dflash_bridge step {step:4d} rel_mse={loss.item():.5f}", flush=True)
 
         dst_ckpt = out_dir / "ckpt_with_dflash_bridges.safetensors"
-        model.save_adapters(str(dst_ckpt), extra={"T_max": model.cfg.max_passes})
+        # Only bridges were trained, but the file replaces the checkpoint it came from.
+        model.save_adapters(
+            str(dst_ckpt),
+            extra={"T_max": cfg.t_max} if cfg.t_max is not None else None,
+            keys=adapter_keys,
+        )
         print(f"saved bridged adapter checkpoint -> {dst_ckpt}", flush=True)
 
 
