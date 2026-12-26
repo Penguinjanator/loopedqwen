@@ -967,7 +967,7 @@ def main():
         print(f"[auto-resume] Restored exact trainer + AdamW state at step {start_step}/{args.steps}", flush=True)
 
     val_log_path = out / "val.jsonl"
-    best_val_score = float("inf")
+    best_val_score = saved_run["best_val"] if saved_run is not None else float("inf")
     if args.val_every > 0 and val_batches and start_step == 0:
         v0 = eval_state_gain_suite(model, val_batches, train_control_t1=args.train_control_t1)
         v0["step"] = 0
@@ -1370,7 +1370,8 @@ def main():
                 tmp_meta = out / "_resume_meta.tmp.pkl"
                 mx.save_safetensors(str(tmp_st), bundle)
                 tmp_meta.write_bytes(
-                    pickle.dumps({"next_step": step + 1, "rng_state": rng.getstate(), "training_args": training})
+                    pickle.dumps({"next_step": step + 1, "rng_state": rng.getstate(), "training_args": training,
+                                  "best_val": best_val_score})
                 )
                 os.replace(tmp_st, resume_st_path)
                 os.replace(tmp_meta, resume_meta_path)

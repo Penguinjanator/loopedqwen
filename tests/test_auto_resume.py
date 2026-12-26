@@ -87,6 +87,24 @@ def test_a_dry_run_leaves_the_state_alone(train, capsys):
     assert "at step 10/12" in capsys.readouterr().out
 
 
+def test_the_best_checkpoint_from_before_the_interruption_is_kept(train, monkeypatch, tmp_path):
+    from looped_qwen38_flash import LoopedQwen38Flash
+
+    losses = iter([1.0, 0.5, 0.9])  # validations at steps 0 and 10, then at 12 after the restart
+    real_loss = LoopedQwen38Flash.chunked_lm_ce_loss
+
+    def loss(self, *a, **k):
+        return real_loss(self, *a, **k) if self.training else mx.array(next(losses))
+
+    monkeypatch.setattr(LoopedQwen38Flash, "chunked_lm_ce_loss", loss)
+    args = ("--train-control-t1", "--val-every", "10", "--val-n", "1")
+    _interrupt(train, *args)
+    best = tmp_path / "out" / "ckpt_best.safetensors"
+    before = best.read_bytes()
+    train(*args)
+    assert next(losses, None) is None and best.read_bytes() == before
+
+
 def test_train_loop_refuses_before_it_loads_the_model(monkeypatch, tmp_path):
     (tmp_path / "_resume_state.safetensors").write_bytes(b"")
     args = ["train", "--out", str(tmp_path), "--auto-resume"]

@@ -483,7 +483,7 @@ def main():
     efforts = ("low", "high", "xhigh")
     log_path = out / "train.jsonl"
     val_log_path = out / "val.jsonl"
-    best_val_nll = float("inf")
+    best_val_nll = saved_run["best_val"] if saved_run is not None else float("inf")
     val_batches: List[Tuple[mx.array, int]] = []
     if args.val_every > 0 and args.val_n > 0:
         val_rng = random.Random(args.seed + 9091)
@@ -920,7 +920,10 @@ def main():
                 tmp_st = out / "_resume_state.tmp.safetensors"
                 tmp_meta = out / "_resume_meta.tmp.pkl"
                 mx.save_safetensors(str(tmp_st), bundle)
-                tmp_meta.write_bytes(pickle.dumps({"next_step": step + 1, "rng_state": rng.getstate(), "training_args": training}))
+                tmp_meta.write_bytes(
+                    pickle.dumps({"next_step": step + 1, "rng_state": rng.getstate(), "training_args": training,
+                                  "best_val": best_val_nll})
+                )
                 os.replace(tmp_st, resume_st_path)
                 os.replace(tmp_meta, resume_meta_path)
             if args.dry_run and step >= 1:
