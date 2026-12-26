@@ -249,6 +249,7 @@ mv runs/v3_bugopt/eval_ckpt/{args.ckpt_hf_prefix}/* runs/v3_bugopt/eval_ckpt/
 
         end_of_job = exit_trap(
             "vllm_uncapped",
+            max_secs=max_secs,
             label=args.label,
             hf_repo=args.hf_repo,
             uploads=[(args.local_out, args.hf_out_prefix, "*")],

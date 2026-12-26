@@ -244,10 +244,70 @@ class PodGuard:
 UPLOAD_SECS = 45 * 60  # time for the first upload attempts after the job has ended
 HOLD_SECS = 2 * 3600  # how long a pod whose upload failed is kept, still retrying
 READ_SECS = 180  # how long the pod waits so that the launcher can read the exit code
-SLACK_SECS = 300
+SLACK_SECS = 900  # includes the time the pod gives a job that ignores its time limit
 
 RC_NOT_SAVED = 4  # the job ended well, but its results could not be uploaded
 RC_UNKNOWN = 3  # the pod was gone before its exit code could be read
+
+# Needs a bash function self_terminate that ends with lq_terminate. The script is started by
+# `timeout`, which sends one SIGTERM at the time limit: bash acts on it only when its current child
+# has ended, and a bash that is killed (out of memory) runs no exit trap at all.
+_KILL_SWITCH = r"""
+lq_terminate() {
+  local pause=15
+  until @PYTHON@ - <<'LQ_TERMINATE_PY'
+import json, os, urllib.request
+query = 'mutation($id: String!) { podTerminate(input: {podId: $id}) }'
+req = urllib.request.Request(
+    'https://api.runpod.io/graphql?api_key=' + os.environ['RUNPOD_API_KEY'],
+    data=json.dumps({'query': query, 'variables': {'id': os.environ['RUNPOD_POD_ID']}}).encode(),
+    headers={'Content-Type': 'application/json', 'User-Agent': 'loopedqwen-self-terminate'},
+)
+reply = json.loads(urllib.request.urlopen(req, timeout=20).read())
+if reply.get('errors'):
+    raise SystemExit(f"[pod] self-terminate refused: {reply['errors']}")
+LQ_TERMINATE_PY
+  do
+    echo "CRITICAL: pod ${RUNPOD_POD_ID:-unknown} could not terminate itself and is STILL BILLING. Next try in $pause s."
+    sleep $pause
+    [ $pause -ge 300 ] || pause=$(( pause * 2 ))
+  done
+}
+
+lq_watchdog() {  # $1: the shell that runs the job
+  set +eu
+  trap '' TERM INT
+  local limit=$(( $(date +%s) + @MAX_SECS@ + 300 )) p
+  while kill -0 $1 2>/dev/null; do
+    case "$(ps -o stat= -p $1)" in Z*) break ;; esac  # dead, but nobody has collected it
+    sleep 30
+    [ $(date +%s) -ge $limit ] || continue
+    if [ $(date +%s) -ge $(( limit + 300 )) ]; then kill -KILL $1; break; fi
+    for p in $(pgrep -P $1); do
+      [ $p = $BASHPID ] || kill -KILL $p
+    done
+  done
+  echo "CRITICAL: the job's shell was killed; its watchdog takes over."
+  lq_watchdog_pid=
+  (exit 137)
+  self_terminate
+}
+
+lq_ending() {  # first command of self_terminate, after it has saved $?
+  set +eu
+  trap '' TERM INT
+  [ -z "$lq_watchdog_pid" ] || kill -KILL $lq_watchdog_pid 2>/dev/null
+}
+"""
+
+# Goes directly before the traps, after self_terminate.
+START_WATCHDOG = "lq_watchdog $$ &\nlq_watchdog_pid=$!\ndisown\n"
+
+
+def kill_switch(max_secs: int, python: str = "python3") -> str:
+    """Bash functions that end a pod also when its job hangs or its shell is killed."""
+    return _KILL_SWITCH.replace("@PYTHON@", python).replace("@MAX_SECS@", str(max_secs))
+
 
 _EXIT_TRAP = r"""
 lq_upload() {
@@ -288,8 +348,7 @@ lq_put() { echo "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"; }
 
 self_terminate() {
   local ec=$? saved=no left end pause
-  set +eu
-  trap '' TERM INT
+  lq_ending
   echo "[@LABEL@] Exiting ($ec). Uploading results, then self-terminating pod ${RUNPOD_POD_ID:-unknown}..."
   end=$(( $(date +%s) + @UPLOAD_SECS@ ))
   for pause in 0 20 60; do
@@ -314,24 +373,9 @@ LQ_LOG_PY
   # The launcher terminates the pod as soon as it sees this file: nothing may be left to upload.
   lq_put /workspace/@JOB@.rc $ec
   sleep @READ_SECS@
-  for pause in 15 60 120 300 0; do
-    @PYTHON@ - <<'LQ_TERMINATE_PY' && return
-import json, os, urllib.request
-query = 'mutation($id: String!) { podTerminate(input: {podId: $id}) }'
-req = urllib.request.Request(
-    'https://api.runpod.io/graphql?api_key=' + os.environ['RUNPOD_API_KEY'],
-    data=json.dumps({'query': query, 'variables': {'id': os.environ['RUNPOD_POD_ID']}}).encode(),
-    headers={'Content-Type': 'application/json', 'User-Agent': 'loopedqwen-self-terminate'},
-)
-reply = json.loads(urllib.request.urlopen(req, timeout=20).read())
-if reply.get('errors'):
-    raise SystemExit(f"[pod] self-terminate refused: {reply['errors']}")
-LQ_TERMINATE_PY
-    sleep $pause
-  done
-  echo "[@LABEL@] CRITICAL: pod ${RUNPOD_POD_ID:-unknown} could not terminate itself and is STILL BILLING."
+  lq_terminate
 }
-trap 'exit 143' TERM INT
+@START_WATCHDOG@trap 'exit 143' TERM INT
 trap self_terminate EXIT
 """
 
@@ -339,6 +383,7 @@ trap self_terminate EXIT
 def exit_trap(
     job: str,
     *,
+    max_secs: int,
     label: str,
     hf_repo: str,
     uploads: list[tuple[str, str, str | None]],
@@ -351,10 +396,14 @@ def exit_trap(
     glob the whole folder is uploaded, except caches and names starting with "_". The job must
     write its log to /workspace/<job>.log. If the upload fails, the pod stays for HOLD_SECS,
     keeps retrying and says so in /workspace/<job>.upload_failed.
+
+    `max_secs` is the time limit that `timeout` enforces on the script. What still runs 5 minutes
+    after it is killed, and a watchdog does all of the above if the script's shell itself was killed.
     """
     specs = [[f"/workspace/loopedqwen/{folder}", dest, pattern] for folder, dest, pattern in uploads]
-    text = _EXIT_TRAP
+    text = kill_switch(max_secs, python) + _EXIT_TRAP
     for key, value in {
+        "START_WATCHDOG": START_WATCHDOG,
         "UPLOADS": json.dumps(specs),
         "PYTHON": python,
         "REPO": hf_repo,

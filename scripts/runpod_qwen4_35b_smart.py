@@ -48,6 +48,8 @@ from runpod_v3_smoke import (
 )
 from runpod_v4_open_channel import find_runpod_api_key, pod_is_running
 
+UPGRADE_SECS = 6 * 3600  # time limit of the job that --upgrade-live-pod starts
+
 
 def create_qwen4_pod(
     api_key: str,
@@ -207,6 +209,7 @@ def main() -> None:
             assert scp_to(u_host, u_port, str(ROOT / up_rel), f"/workspace/loopedqwen/{up_rel}") == 0
         end_of_job = exit_trap(
             "qwen4_pipeline",
+            max_secs=UPGRADE_SECS,
             label="q4-pod",
             hf_repo=args.hf_staging_repo,
             uploads=[("runs/qwen4_35b_v41", f"{args.hf_out_prefix}/runs", None)],
@@ -341,7 +344,7 @@ echo "================ SHARD W3 COMPLETE ================"
             "done\n"
             "rm -f /workspace/qwen4_pipeline.rc /workspace/qwen4_pipeline.upload_failed\n"
             "sleep 4\n"
-            "nohup timeout --signal=TERM 21600 bash /workspace/run_qwen4_fast_sft_w3.sh >> /workspace/qwen4_pipeline.log 2>&1 < /dev/null &\n"
+            f"nohup timeout --signal=TERM {UPGRADE_SECS} bash /workspace/run_qwen4_fast_sft_w3.sh >> /workspace/qwen4_pipeline.log 2>&1 < /dev/null &\n"
             "sleep 2 && ps aux | grep '[r]un_qwen4_fast_sft_w3.sh'\n"
         )
         assert ssh_run(u_host, u_port, swap_cmd, timeout_s=60) == 0, "Failed hot-upgrading live pod"
@@ -869,6 +872,7 @@ rm -rf /workspace/anchors_qwen4_b12 /workspace/qwen4_35b_rows.jsonl
 
         end_of_job = exit_trap(
             "qwen4_pipeline",
+            max_secs=max_secs,
             label="q4-pod",
             hf_repo=args.hf_staging_repo,
             uploads=[

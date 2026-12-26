@@ -118,6 +118,7 @@ def main() -> None:
         mtp_only_flag = "1" if args.mtp_only else "0"
         end_of_job = exit_trap(
             "rlvr",
+            max_secs=max_secs,
             label="rlvr-pod",
             hf_repo=args.hf_repo,
             uploads=[

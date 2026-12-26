@@ -190,6 +190,7 @@ mkdir -p /workspace/loopedqwen/data/public_benchmarks /workspace/loopedqwen/runs
     skip_flag = "--skip-standalone-smoke" if skip_standalone_smoke else ""
     end_of_job = exit_trap(
         "vllm_grid",
+        max_secs=max_secs,
         label=label,
         hf_repo=hf_repo,
         uploads=[("runs/v3_bugopt/vllm_eval_stage1a_600", "v3_runs/vllm_eval_stage1a_600", "*")],

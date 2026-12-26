@@ -304,6 +304,7 @@ V41_FINAL_CKPT="runs/v41_progressive/stage2_rlvr160/ckpt_final.safetensors"
 
         end_of_job = exit_trap(
             "v41_pipeline",
+            max_secs=max_secs,
             label="v4.1-pod",
             hf_repo=args.hf_staging_repo,
             uploads=[

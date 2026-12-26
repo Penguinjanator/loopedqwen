@@ -198,6 +198,7 @@ python3 -u scripts/eval_public_coding.py \\
         max_secs = args.max_mins * 60
         end_of_job = exit_trap(
             job,
+            max_secs=max_secs,
             label="eval-pod",
             hf_repo=args.hf_repo,
             uploads=[("runs/v3_bugopt/eval_out", f"v3_runs/eval_{args.ckpt_name}", "**/*.jsonl")],

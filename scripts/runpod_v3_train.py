@@ -188,6 +188,7 @@ def main() -> None:
         skip_1a_flag = "1" if args.skip_1a else "0"
         end_of_job = exit_trap(
             "train",
+            max_secs=max_secs,
             label="pod",
             hf_repo=args.hf_repo,
             uploads=[

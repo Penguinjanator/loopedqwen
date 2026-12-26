@@ -459,6 +459,7 @@ sync_hf_dir "runs/v4_open_channel/eval_6arm" "runs/eval_6arm"
 
         end_of_job = exit_trap(
             "v4_pipeline",
+            max_secs=max_secs,
             label="v4-pod",
             hf_repo=args.hf_staging_repo,
             uploads=uploads,

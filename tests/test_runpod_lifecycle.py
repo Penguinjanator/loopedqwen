@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import runpod_v3_smoke as smoke  # noqa: E402
+from runpod_lifecycle import START_WATCHDOG  # noqa: E402
 
 REAL_RUN = subprocess.run  # the launchers see FakeCloud instead
 
@@ -587,6 +588,9 @@ import io, json, os, urllib.request
 
 def urlopen(req, timeout=None):
     assert req.full_url == "https://api.runpod.io/graphql?api_key=" + os.environ["RUNPOD_API_KEY"], req.full_url
+    box = os.environ["BOX"]
+    if float(open(box + "/clock").read()) < float(open(box + "/runpod_up_at").read()):
+        raise OSError("RunPod is down")
     body = json.loads(req.data)
     assert "podTerminate" in body["query"] and "$id: String!" in body["query"], body
     with open(os.environ["BOX"] + "/events", "a") as f:
@@ -614,11 +618,16 @@ class FakePod:
             self.stub("timeout", 'shift 3; exec "$@"')
         (box / "clock").write_text("1000000\n")
         self.hub_up_at(0)
+        self.runpod_up_at(0)
+        self.watchdog = False
 
     def stub(self, name: str, body: str) -> None:
         path = self.box / "bin" / name
         path.write_text(f"#!/bin/bash\n{body}\n")
         path.chmod(0o755)
+
+    def runpod_up_at(self, seconds: float) -> None:
+        (self.box / "runpod_up_at").write_text(str(1_000_000 + seconds))
 
     def hub_up_at(self, seconds: float) -> None:
         (self.box / "hub_up_at").write_text(str(1_000_000 + seconds))
@@ -626,6 +635,8 @@ class FakePod:
     def local(self, text: str) -> str:
         # The script kills processes by name: give this pod its own name, or it would hit others here.
         text = text.replace("eval_public_coding", f"eval_{self.box.parent.name}_{self.box.name}")
+        if not self.watchdog:  # it would move the clock all the time
+            text = text.replace(START_WATCHDOG, "lq_watchdog_pid=\n")
         text = text.replace("/workspace", str(self.ws)).replace("/opt/vllm/bin/python", "python3")
         return text.replace("/proc/1/environ", "/nonexistent").replace("/etc/rp_environment", "/nonexistent")
 
@@ -726,6 +737,17 @@ class EndOfJobChecks:
                 self.assertIsNone(pod.read(f"{self.job}.upload_failed"))
                 self.assertIn(f"DONE:{rc}", pod.bash(self.poll_cmd).stdout)
 
+    def test_watchdog_ends_the_pod_when_the_shell_of_the_job_was_killed(self) -> None:
+        pod = self.pod()
+        limits = re.search(r"timeout --signal=TERM (\d+) bash", self.launch_cmd)[1]
+        self.assertIn(f"limit=$(( $(date +%s) + {limits} + 300 ))", self.script)
+        pod.watchdog = True
+        pod.run_job(self.work() + "kill -KILL $$")
+        self.assertEqual(len(pod.events), len(self.results) + 2, pod.output)
+        self.assertEqual(pod.events[-1], "terminate pod1")
+        self.assertEqual(pod.read(f"{self.job}.rc"), "137")
+        self.assertLess(pod.elapsed, 600)
+
     def test_failed_upload_keeps_the_pod_and_is_retried(self) -> None:
         pod = self.pod()
         pod.hub_up_at(3600)
@@ -802,6 +824,28 @@ class EvalEndOfJobTest(EndOfJobChecks, RemoteJobCase):
         self.assertGreater(pod.elapsed, 7200)
         self.assertLess(pod.elapsed, 7200 + 900)
         self.assertRegex(pod.bash(self.poll_cmd).stdout, r"DONE:0\nUPLOAD_FAILED:-\d+")
+
+    def test_job_that_ignores_its_time_limit_is_killed(self) -> None:
+        # At the limit `timeout` sends SIGTERM once; bash acts on it only when its child has ended.
+        pod = self.pod()
+        pod.watchdog = True
+        pod.run_job(
+            self.work() + "( /bin/sleep 0.3; kill -TERM $$ ) &\n"
+            "python3 -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(40)'"
+        )
+        self.assertEqual(len(pod.events), len(self.results) + 2, pod.output)
+        self.assertEqual(pod.events[-1], "terminate pod1")
+        self.assertEqual(pod.read(f"{self.job}.rc"), "143")
+        self.assertGreater(pod.elapsed, 90 * 60 + 300)
+        self.assertLess(pod.elapsed, 90 * 60 + 900)
+
+    def test_pod_never_stops_trying_to_terminate_itself(self) -> None:
+        pod = self.pod()
+        pod.runpod_up_at(6 * 3600)
+        pod.run_job("exit 1")
+        self.assertEqual(pod.events[-1:], ["terminate pod1"], pod.output)
+        self.assertLess(pod.elapsed, 6 * 3600 + 900)
+        self.assertIn("STILL BILLING", pod.output)
 
     def test_job_without_results_does_not_hold_the_pod(self) -> None:
         pod = self.pod()
@@ -1124,6 +1168,14 @@ class ZeroTrainFinalSyncTest(ZeroTrainCase, RemoteJobCase):
         self.assertEqual(self.cloud.pods, {})
         hours = (self.cloud.now - self.launched_at) / 3600
         self.assertLess(hours * 3.0, 25 + 1)
+
+    def test_watchdog_ends_the_pod_when_the_shell_of_the_suite_was_killed(self) -> None:
+        self.run_suite()
+        pod = FakePod(self.tmp / "box", self.script)
+        pod.watchdog = True
+        pod.run_job("kill -KILL $$")
+        self.assertEqual(pod.read("results_zero_train/suite.rc"), "137", pod.output)
+        self.assertEqual(pod.events, ["terminate pod1"], pod.output)
 
     def test_pod_waits_for_the_launcher_and_then_terminates_itself(self) -> None:
         self.run_suite()

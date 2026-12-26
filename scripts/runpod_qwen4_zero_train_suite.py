@@ -30,7 +30,15 @@ ROOT = Path(__file__).resolve().parents[1]
 NEXT_ROOT = Path("/Volumes/Mover/model-work/loopedqwen-next")
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from runpod_lifecycle import RC_NOT_SAVED, RC_UNKNOWN, PodCreateUnknown, PodGuard, create_pod_once
+from runpod_lifecycle import (
+    RC_NOT_SAVED,
+    RC_UNKNOWN,
+    START_WATCHDOG,
+    PodCreateUnknown,
+    PodGuard,
+    create_pod_once,
+    kill_switch,
+)
 from runpod_v3_eval import scp_from, scp_to
 from runpod_v3_smoke import (
     gql,
@@ -234,30 +242,17 @@ mark_phase() {{
   echo "[PHASE $(date -u +%Y-%m-%dT%H:%M:%SZ)] $1" | tee -a /workspace/results_zero_train/phase_progress.log
 }}
 
+{kill_switch(max_seconds)}
 self_terminate() {{
-  local ec=$? pause
-  set +eu
-  trap '' TERM INT  # `timeout` may still fire during the wait below, and the pod must terminate itself
+  local ec=$?
+  lq_ending
   echo "$ec" > /workspace/results_zero_train/suite.rc
   echo "[q4-suite-exit] rc=$ec at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   # The launcher terminates the pod as soon as it has pulled the results. This is for when it cannot.
   sleep {POD_WAIT_SECS}
-  for pause in 15 60 120 300 0; do
-    python3 -c "
-import json, os, urllib.request
-req = urllib.request.Request(
-    'https://api.runpod.io/graphql?api_key=' + os.environ['RUNPOD_API_KEY'],
-    data=json.dumps({{'query': 'mutation(\\$id: String!) {{ podTerminate(input: {{podId: \\$id}}) }}', 'variables': {{'id': os.environ['RUNPOD_POD_ID']}}}}).encode(),
-    headers={{'Content-Type': 'application/json', 'User-Agent': 'qwen4-zero-train-self-terminate'}},
-)
-reply = json.loads(urllib.request.urlopen(req, timeout=20).read())
-if reply.get('errors'):
-    raise SystemExit('[q4-suite] Self-terminate refused: ' + str(reply['errors']))
-" && return
-    sleep $pause
-  done
+  lq_terminate
 }}
-trap 'exit 143' TERM INT
+{START_WATCHDOG}trap 'exit 143' TERM INT
 trap self_terminate EXIT
 
 cd /workspace/loopedqwen
