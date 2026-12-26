@@ -34,10 +34,11 @@ from typing import Any, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from code_sandbox import require_sandbox
 from data.coding_tasks import (
     build_coding_split,
+    check_model_code,
     load_external_coding_dataset,
-    run_code_tests,
 )
 
 CODE_BLOCK_RE = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL)
@@ -90,7 +91,7 @@ def verify_and_record(
         return None, "no_answer"
     if item.get("tests"):
         code = extract_python_code(answer)
-        if not run_code_tests(code, item["tests"]):
+        if check_model_code(code, item["tests"]) != "ok":
             return None, "test_fail"
     rec = {
         "task": "code_distilled",
@@ -612,6 +613,7 @@ def main():
     ap.add_argument("--no-resume", action="store_true", help="Overwrite --out instead of resuming")
     ap.add_argument("--out", default="data/distilled_coding.jsonl")
     args = ap.parse_args()
+    require_sandbox()
 
     engine = args.engine or ("api" if args.api_url else "batch")
     if engine == "api" and not args.api_url:

@@ -22,7 +22,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import mlx.core as mx
-from data.coding_tasks import build_coding_split, run_code_tests
+from code_sandbox import require_sandbox
+from data.coding_tasks import build_coding_split, check_model_code
 from looped_qwen38 import LoopConfig, LoopedQwen38
 from speculative import attach_mtp, mtp_speculative_generate, resolve_mtp_file
 
@@ -148,6 +149,7 @@ def main():
     ap.add_argument("--tag", default="coding_eval")
     ap.add_argument("--out", default=None, help="Explicit output directory (overrides --tag)")
     args = ap.parse_args()
+    require_sandbox()
     if args.mtp:
         args.engine = "mtp"
 
@@ -230,12 +232,14 @@ def main():
                         out_ids, finish, elapsed = res[i]
                         text = tok.decode(out_ids)
                         code = extract_candidate_code(text, args.thinking)
-                        passed = bool(code and run_code_tests(code, items[i]["tests"]))
+                        verdict = check_model_code(code, items[i]["tests"]) if code else "no code"
+                        passed = verdict == "ok"
                         row = {
                             "T": T,
                             "i": i,
                             "subtask": items[i]["subtask"],
                             "passed": passed,
+                            "verdict": verdict,
                             "finish": finish,
                             "tokens": len(out_ids),
                             "seconds": elapsed,
@@ -316,7 +320,8 @@ def main():
                 caps += int(finish == "length")
                 text = tok.decode(out_ids)
                 code = extract_candidate_code(text, args.thinking)
-                passed = bool(code and run_code_tests(code, it["tests"]))
+                verdict = check_model_code(code, it["tests"]) if code else "no code"
+                passed = verdict == "ok"
                 n_pass += int(passed)
 
                 row = {
@@ -324,6 +329,7 @@ def main():
                     "i": i,
                     "subtask": it["subtask"],
                     "passed": passed,
+                    "verdict": verdict,
                     "finish": finish,
                     "tokens": len(out_ids),
                     "seconds": elapsed,
