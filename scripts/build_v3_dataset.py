@@ -47,6 +47,7 @@ import re
 import sys
 import time
 import urllib.request
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -114,13 +115,22 @@ def _ngrams(norm_s: str, n: int = 8) -> Set[str]:
 
 
 class BenchmarkDedup:
+    JSONL_KEYS = ("prompt", "question", "problem", "text", "content", "canonical_solution",
+                  "question_content", "Question", "Problem")
+    PARQUET_KEYS = ("question", "problem", "prompt", "question_content", "Question", "Problem")
+    # What the promise "deduplicated against every benchmark" rests on
+    EXPECTED = ("public_benchmarks/test6.jsonl", "public_benchmarks/mbpp_plus.jsonl",
+                "public_benchmarks/gpqa_diamond.jsonl", "public_benchmarks/aime_2025.jsonl",
+                "public_benchmarks/test-00000-of-00001-5973903632b82d40.parquet",
+                "aime.parquet", "gsm8k_test.parquet")
+
     def __init__(self, repo_root: Path):
         self.exact_hashes: Set[str] = set()
         self.ngram_index: Set[str] = set()
         self.n_loaded = 0
         self._load_all(repo_root)
 
-    def _add_prompt(self, text: str) -> None:
+    def _add_prompt(self, text: str, boilerplate: Set[str] = frozenset()) -> None:
         if not text or len(text) < 20:
             return
         ns = _norm_text(text)
@@ -128,7 +138,8 @@ class BenchmarkDedup:
             return
         self.exact_hashes.add(hashlib.sha256(ns.encode()).hexdigest())
         # Sample up to 60 8-grams per benchmark prompt to keep memory bounded & fast
-        grams = list(_ngrams(ns, 8))
+        # (sorted: a set has another order in every process)
+        grams = sorted(_ngrams(ns, 8) - boilerplate)
         if len(grams) > 60:
             step = max(1, len(grams) // 60)
             grams = grams[::step]
@@ -136,39 +147,39 @@ class BenchmarkDedup:
         self.n_loaded += 1
 
     def _load_all(self, repo_root: Path) -> None:
-        pb_dir = repo_root / "data" / "public_benchmarks"
-        if pb_dir.exists():
-            for p in sorted(pb_dir.glob("*.jsonl")):
-                try:
-                    for line in p.read_text(errors="ignore").splitlines():
-                        if not line.strip():
-                            continue
-                        row = json.loads(line)
-                        for k in ("prompt", "question", "problem", "text", "content", "canonical_solution"):
-                            if isinstance(row.get(k), str):
-                                self._add_prompt(row[k])
-                except Exception:
-                    pass
-            for p in sorted(pb_dir.glob("*.parquet")):
-                self._load_parquet(p)
-        for pq_name in ("aime.parquet", "gsm8k_test.parquet", "gsm8k_platinum.parquet"):
-            p = repo_root / "data" / pq_name
+        data = repo_root / "data"
+        missing = [name for name in self.EXPECTED if not (data / name).exists()]
+        if missing:
+            print(f"[dedup] WARNING: no protection against {', '.join(missing)}: not in {data}", flush=True)
+        files = sorted((data / "public_benchmarks").glob("*.jsonl"))
+        files += sorted((data / "public_benchmarks").glob("*.parquet"))
+        files += [data / name for name in ("aime.parquet", "gsm8k_test.parquet", "gsm8k_platinum.parquet")]
+        for p in files:
             if p.exists():
-                self._load_parquet(p)
+                self._load_file(p)
         print(
             f"[dedup] Loaded {self.n_loaded} benchmark strings ({len(self.ngram_index):,} 8-grams)",
             flush=True,
         )
 
-    def _load_parquet(self, p: Path) -> None:
-        try:
-            tbl = pq.read_table(p)
-            for row in tbl.to_pylist():
-                for k in ("question", "problem", "prompt", "Question", "Problem"):
-                    if isinstance(row.get(k), str):
-                        self._add_prompt(row[k])
-        except Exception:
-            pass
+    def _load_file(self, p: Path) -> None:
+        if p.suffix == ".parquet":
+            keys, rows = self.PARQUET_KEYS, pq.read_table(p).to_pylist()
+        else:
+            # Not splitlines(): the texts contain other line separators such as U+2028
+            lines = p.read_text(encoding="utf-8", errors="ignore").split("\n")
+            keys, rows = self.JSONL_KEYS, [json.loads(line) for line in lines if line.strip()]
+        # "The input is given from Standard Input in the following format" is four 8-grams, enough to
+        # reject a training item. LiveCodeBench phrases found in several problems say nothing.
+        phrases = Counter(g for row in rows for g in _ngrams(_norm_text(str(row.get("question_content") or "")), 8))
+        boilerplate = {g for g, n in phrases.items() if n >= 3}
+        before = self.n_loaded
+        for row in rows:
+            for k in keys:
+                if isinstance(row.get(k), str):
+                    self._add_prompt(row[k], boilerplate if k == "question_content" else frozenset())
+        if self.n_loaded == before:
+            raise ValueError(f"{p} adds nothing to the contamination check: no text under {', '.join(keys)}")
 
     def is_contaminated(self, prompt: str) -> bool:
         ns = _norm_text(prompt)
