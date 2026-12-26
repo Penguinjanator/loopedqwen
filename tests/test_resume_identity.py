@@ -218,6 +218,44 @@ def test_v31_stage_counts_as_done_for_the_current_checkpoint_only(v31, tmp_path,
     assert not done()
 
 
+# --- What a cap can tell ----------------------------------------------------------------------
+
+def _row(i, tokens, finish, passed):
+    return {"suite": "aime_2024_official", "T": 2, "i": i, "tokens": tokens, "finish": finish, "passed": passed,
+            "passed_24k": passed, "passed_64k": passed, "finish_24k": finish, "finish_64k": finish}
+
+
+def test_a_run_with_a_small_cap_reports_no_result_at_a_larger_one(v31, uncapped, monkeypatch, tmp_path):
+    cut = types.SimpleNamespace(token_ids=[1] * 24576, text="still reasoning: def add", finish_reason="length")
+    monkeypatch.setattr(sys.modules[__name__], "_answer", lambda real=_answer: cut if FakeLLM.answer == "cut" else real())
+    v31()
+    path = tmp_path / "gpqa_diamond_full_v31_T2.jsonl"
+    assert _last_summary(path)["pass_at_1_64k"] == 1.0, "answers that ended are the same at every cap"
+    (tmp_path / "ckpt/ckpt_200.safetensors").write_text("cut")
+    v31()
+    summary = _last_summary(path)
+    assert (summary["passed"], summary["passed_24k"], summary["cap_hits_24k"]) == (0, 0, 4)
+    assert summary["passed_64k"] is None and summary["pass_at_1_64k"] is None
+    tournament = json.loads((tmp_path / "tournament_v31.json").read_text())["checkpoints"]["ckpt_200"]
+    assert not [k for k in tournament if "64k" in k], "the tournament is decided at the cap that was run"
+    assert tournament["cap_tokens"] == 24576
+
+
+def test_scoreboard_does_not_compare_at_a_limit_that_was_not_run(tmp_path):
+    from scripts.vllm_eval_uncapped import aggregate_uncapped_scoreboard
+
+    runs = {"T1": [_row(0, 40000, "stop", True), _row(1, 100, "stop", False)],
+            "v31_T2": [_row(0, 24576, "length", False), _row(1, 100, "stop", True)]}
+    runs["T1"][0].update(passed_24k=False, finish_24k="length")
+    for tag, rows in runs.items():
+        summary = {"summary": True, "suite": "aime_2024_official", "T": tag, "tag": tag, "n": 2, "passed_64k": 1}
+        (tmp_path / f"aime_2024_official_{tag}.jsonl").write_text("\n".join(map(json.dumps, [*rows, summary])))
+    board = aggregate_uncapped_scoreboard(tmp_path)["aime_2024_official"]
+    assert board["v31_T2_vs_T1_24k"] == {"wins": 1, "losses": 0, "net": 1}
+    assert board["v31_T2_vs_T1_64k"] == {"not_measured": 1, "n": 2}
+    assert board["depths"]["v31_T2"]["passed_64k"] is None and board["depths"]["T1"]["passed_64k"] == 1
+
+
 # --- eval_public_coding and eval_public_mlx_serve ---------------------------------------------
 
 @pytest.fixture

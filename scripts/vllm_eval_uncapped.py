@@ -61,6 +61,43 @@ from scripts.run_identity import (
 )
 
 
+LIMITS = {"24k": 24576, "64k": 65536}
+
+
+def blank_unmeasured(row: dict) -> dict:
+    """The row without results at a limit that it cannot tell: it was cut off by a smaller cap.
+
+    The direct suites have a small cap of their own at every limit and keep their results.
+    """
+    out = dict(row)
+    if row["finish"] == "length" and not row["suite"].endswith("_direct"):
+        for label, limit in LIMITS.items():
+            if row["tokens"] < limit:
+                out[f"passed_{label}"] = out[f"finish_{label}"] = None
+    return out
+
+
+def limit_counts(rows: List[dict]) -> Dict[str, Any]:
+    """The summary fields per limit; None where a row does not tell the result at that limit."""
+    out: Dict[str, Any] = {}
+    for label in LIMITS:
+        known = all(r[f"passed_{label}"] is not None for r in rows)
+        n_pass = sum(bool(r[f"passed_{label}"]) for r in rows)
+        out[f"passed_{label}"] = n_pass if known else None
+        out[f"pass_at_1_{label}"] = round(n_pass / max(1, len(rows)), 4) if known else None
+        out[f"cap_hits_{label}"] = sum(r[f"finish_{label}"] == "length" for r in rows) if known else None
+    return out
+
+
+def limit_text(summary: dict) -> str:
+    return " | ".join(
+        f"{label}={summary[f'passed_{label}']}/{summary['n']} "
+        f"({100 * summary[f'pass_at_1_{label}']:.1f}%, {summary[f'cap_hits_{label}']} caps)"
+        if summary[f"passed_{label}"] is not None else f"{label}=not measured, answers were cut off earlier"
+        for label in LIMITS
+    )
+
+
 def load_suites_for_mode(mode: str, cache_dir: Path, cap_tokens: int = 81920, aime_trials: int = 1) -> Dict[str, dict]:
     if mode == "stage1a-completion":
         he_items = pq.read_table(str(ROOT / "data/public_benchmarks/test-00000-of-00001-5973903632b82d40.parquet")).to_pylist()
@@ -534,7 +571,7 @@ def run_worker_depth(
             finish_24k = "length"
 
         tail_snip = raw_80k.rpartition("</think>")[2][-240:] if "</think>" in raw_80k else raw_80k[-240:]
-        return {
+        return blank_unmeasured({
             "suite": sname,
             "T": T,
             "i": idx,
@@ -548,7 +585,7 @@ def run_worker_depth(
             "reused_24k_stop": False,
             "tail": tail_snip,
             "run": content_id(identities[sname]),
-        }
+        })
 
     gen_results: Dict[Tuple[str, int], dict] = {}
     dt_all = 0.0
@@ -640,16 +677,12 @@ def run_worker_depth(
         rows = []
         for idx in range(len(items)):
             if idx in reused:
-                rows.append({**reused[idx], "run": content_id(identities[sname])})
+                rows.append(blank_unmeasured({**reused[idx], "run": content_id(identities[sname])}))
             else:
                 rows.append(gen_results[(sname, idx)])
 
         n_tot = len(rows)
-        p24 = sum(r["passed_24k"] for r in rows)
-        p64 = sum(r["passed_64k"] for r in rows)
         p80 = sum(r["passed"] for r in rows)
-        c24 = sum(r["finish_24k"] == "length" for r in rows)
-        c64 = sum(r["finish_64k"] == "length" for r in rows)
         c80 = sum(r["finish"] == "length" for r in rows)
         mean_tok = sum(r["tokens"] for r in rows) / max(1, n_tot)
         max_tok_seen = max((r["tokens"] for r in rows), default=0)
@@ -660,12 +693,7 @@ def run_worker_depth(
             "T": T,
             "tag": eff_tag,
             "n": n_tot,
-            "passed_24k": p24,
-            "pass_at_1_24k": round(p24 / max(1, n_tot), 4),
-            "cap_hits_24k": c24,
-            "passed_64k": p64,
-            "pass_at_1_64k": round(p64 / max(1, n_tot), 4),
-            "cap_hits_64k": c64,
+            **limit_counts(rows),
             "passed": p80,
             "pass_at_1": round(p80 / max(1, n_tot), 4),
             "cap_hits": c80,
@@ -679,9 +707,8 @@ def run_worker_depth(
         out_f = out_dir / f"{sname}_{eff_tag}.jsonl"
         out_f.write_text("\n".join(json.dumps(r) for r in rows + [summary]) + "\n")
         print(
-            f"[RESULT {eff_tag}] {sname}: 24k={p24}/{n_tot} ({100*p24/n_tot:.1f}%, {c24} caps) | "
-            f"64k={p64}/{n_tot} ({100*p64/n_tot:.1f}%, {c64} caps) | "
-            f"80k={p80}/{n_tot} ({100*p80/n_tot:.1f}%, {c80} caps) | mean_tok={mean_tok:.1f} (max={max_tok_seen})",
+            f"[RESULT {eff_tag}] {sname}: {limit_text(summary)} | "
+            f"own cap {cfg['max_tokens']}={p80}/{n_tot} ({100*p80/n_tot:.1f}%, {c80} caps) | mean_tok={mean_tok:.1f} (max={max_tok_seen})",
             flush=True,
         )
         if api is not None:
@@ -707,7 +734,9 @@ def aggregate_uncapped_scoreboard(out_dir: Path, out_name: str = "scoreboard_unc
         s = sums[-1]
         sname = s["suite"]
         key_tag = str(s.get("tag") or s["T"])
-        items = {int(r["i"]): r for r in lines if not r.get("summary")}
+        items = {int(r["i"]): blank_unmeasured({"suite": sname, **r}) for r in lines if not r.get("summary")}
+        if all("passed_64k" in r for r in items.values()):
+            s = {**s, **limit_counts(list(items.values()))}
         entry = board.setdefault(sname, {"depths": {}, "items": {}})
         entry["depths"][key_tag] = s
         entry["items"][key_tag] = items
@@ -725,6 +754,10 @@ def aggregate_uncapped_scoreboard(out_dir: Path, out_name: str = "scoreboard_unc
                         continue
                     id_map = data["items"][d_str]
                     common = sorted(set(ib) & set(id_map))
+                    unknown = sum(ib[k][field] is None or id_map[k][field] is None for k in common)
+                    if unknown:
+                        rep_s[f"{d_str}_vs_{base_k}_{cap_key}"] = {"not_measured": unknown, "n": len(common)}
+                        continue
                     w = sum((not ib[k][field]) and id_map[k][field] for k in common)
                     l = sum(ib[k][field] and (not id_map[k][field]) for k in common)
                     rep_s[f"{d_str}_vs_{base_k}_{cap_key}"] = {"wins": w, "losses": l, "net": w - l}

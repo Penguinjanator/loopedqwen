@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Hot-Swap vLLM Verification Pipeline for Looped Qwen3.8-27B `v3.1` + `LoopCD-Hidden` (`T=2, 3, 4`).
 
+All workers cut answers off at `CAP_TOKENS` = 24,576 (`24k`). The stored Stage A results of
+`ckpt_200` and `ckpt_300` were measured with an earlier cap of 65,536.
+
 Executes in 3 isolated per-depth workers (`T=2`, `T=3`, `T=4`) using zero-restart in-place
 CUDA-Graph hot-swapping (`reload_loop_adapters` in `0.2s`, `set_loop_cd_omega` in `0.001s`):
 
-  * **Worker `T=2` (`cap=65,536` = `64k`, `ref=first`):**
+  * **Worker `T=2` (`ref=first`):**
     1. **Stage A — `v3.1` Checkpoint Tournament (`ckpt_200` vs `ckpt_300` vs `ckpt_400`, `ω=0`):**
        Evaluates `gpqa_gate50` (`18` exact `v3`-regressed items + `32` anchors), `livecodebench_v6_sub40`,
        `aime_2025_official` (`n=30`), and `humaneval_plus_direct` (`n=164`). Selects `W*`.
@@ -17,11 +20,11 @@ CUDA-Graph hot-swapping (`reload_loop_adapters` in `0.2s`, `set_loop_cd_omega` i
        Copies `humaneval_plus_direct_v31_T2` (`+0/-0` zero Direct regression guaranteed) and evaluates
        all 6 thinking suites (`n=198` full GPQA, `LCB 60`, `AIME 24/25`, `HEFix 164`, `MMLU 100`) at `ω=0.25`.
 
-  * **Worker `T=3` (`96` layers, `cap=49,152` = `48k`, `ref=prev`):**
+  * **Worker `T=3` (`96` layers, `ref=prev`):**
     Evaluates `W*` unguided (`v31_T3`, `ω=0`) vs gentler higher-depth `LoopCD` (`v31_T3_cd015`, `ω=0.15, prev`)
     across `gpqa_gate50`, `livecodebench_v6_sub40`, `aime_2024_official`, `aime_2025_official`, and `humanevalfix_think` (`n=100`).
 
-  * **Worker `T=4` (`112` layers — `v3.1`'s native `T_max=4`, `cap=49,152` = `48k`, `ref=prev`):**
+  * **Worker `T=4` (`112` layers — `v3.1`'s native `T_max=4`, `ref=prev`):**
     Evaluates `W*` unguided (`v31_T4`, `ω=0`) vs gentler higher-depth `LoopCD` (`v31_T4_cd015`, `ω=0.15, prev`)
     across the exact same 5 high-depth suites.
 """
@@ -47,9 +50,12 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from code_sandbox import require_sandbox
 from vllm_eval_uncapped import (
     aggregate_uncapped_scoreboard,
+    blank_unmeasured,
     build_prompt_for,
     download_parquet_cached,
     grade_item_for,
+    limit_counts,
+    limit_text,
 )
 from scripts.run_identity import (
     GRADING,
@@ -63,6 +69,8 @@ from scripts.run_identity import (
     summary_row,
 )
 from scripts.vllm_eval_grid import answers_identity
+
+CAP_TOKENS = 24576
 
 GPQA_REG_INDICES: List[int] = [
     30, 38, 64, 81, 83, 84, 90, 98, 101, 102, 111, 119, 130, 133, 141, 143, 173, 189
@@ -261,7 +269,7 @@ def run_suite_group(
             finish_24k = "length"
 
         tail_snip = raw_full.rpartition("</think>")[2][-240:] if "</think>" in raw_full else raw_full[-240:]
-        return {
+        return blank_unmeasured({
             "suite": sname,
             "T": T,
             "tag": tag,
@@ -275,7 +283,7 @@ def run_suite_group(
             "finish": finish_full,
             "tail": tail_snip,
             "run": content_id(identities[sname]),
-        }
+        })
 
     gen_results: Dict[Tuple[str, int], dict] = {}
     dt_all = 0.0
@@ -352,12 +360,9 @@ def run_suite_group(
             r["T"] = T
             r["tag"] = tag
             r["run"] = content_id(identities[sname])
+        rows = [blank_unmeasured(r) for r in rows]
         n_tot = len(rows)
-        p24 = sum(bool(r["passed_24k"]) for r in rows)
-        p64 = sum(bool(r["passed_64k"]) for r in rows)
         p80 = sum(bool(r["passed"]) for r in rows)
-        c24 = sum(r["finish_24k"] == "length" for r in rows)
-        c64 = sum(r["finish_64k"] == "length" for r in rows)
         c80 = sum(r["finish"] == "length" for r in rows)
         mean_tok = sum(int(r["tokens"]) for r in rows) / max(1, n_tot)
         summary = {
@@ -366,12 +371,7 @@ def run_suite_group(
             "T": T,
             "tag": tag,
             "n": n_tot,
-            "passed_24k": p24,
-            "pass_at_1_24k": round(p24 / max(1, n_tot), 4),
-            "cap_hits_24k": c24,
-            "passed_64k": p64,
-            "pass_at_1_64k": round(p64 / max(1, n_tot), 4),
-            "cap_hits_64k": c64,
+            **limit_counts(rows),
             "passed": p80,
             "pass_at_1": round(p80 / max(1, n_tot), 4),
             "cap_hits": c80,
@@ -383,8 +383,7 @@ def run_suite_group(
         out_f.write_text("\n".join(json.dumps(r) for r in rows + [summary]) + "\n")
         summaries[sname] = summary
         print(
-            f"[RESULT {tag}] {sname}: 24k={p24}/{n_tot} ({100*p24/n_tot:.1f}%) | "
-            f"64k={p64}/{n_tot} ({100*p64/n_tot:.1f}%, {c64} caps) | mean_tok={mean_tok:.1f}",
+            f"[RESULT {tag}] {sname}: {limit_text(summary)} | mean_tok={mean_tok:.1f}",
             flush=True,
         )
         if api is not None:
@@ -476,7 +475,7 @@ def run_worker_t2(
             ckpts[f"ckpt_{s}"] = str(p.resolve())
     assert Path(ckpts["ckpt_200"]).exists(), f"Missing ckpt_200 at {ckpts['ckpt_200']}"
 
-    cap_tokens = 24576
+    cap_tokens = CAP_TOKENS
     max_model_len = 28672
     max_num_seqs = 64
 
@@ -558,22 +557,23 @@ def run_worker_t2(
                 model_id=model_id, ckpt=ckpts[cname], omega=0.0, cd_ref="first", trust_unrecorded=trust_unrecorded,
             )
             gpqa_rows = load_rows_map(out_dir / f"gpqa_gate50_{tag_c}.jsonl")
-            reg_ok = sum(bool(gpqa_rows[i]["passed_64k"]) for i in reg_set if i in gpqa_rows)
-            anc_ok = sum(bool(r["passed_64k"]) for i, r in gpqa_rows.items() if i not in reg_set)
+            reg_ok = sum(bool(gpqa_rows[i]["passed"]) for i in reg_set if i in gpqa_rows)
+            anc_ok = sum(bool(r["passed"]) for i, r in gpqa_rows.items() if i not in reg_set)
             comp = (
-                0.35 * sums["gpqa_gate50"]["pass_at_1_64k"]
-                + 0.30 * sums["livecodebench_v6_sub40"]["pass_at_1_64k"]
-                + 0.20 * sums["aime_2025_official"]["pass_at_1_64k"]
-                + 0.15 * sums["humaneval_plus_direct"]["pass_at_1_64k"]
+                0.35 * sums["gpqa_gate50"]["pass_at_1"]
+                + 0.30 * sums["livecodebench_v6_sub40"]["pass_at_1"]
+                + 0.20 * sums["aime_2025_official"]["pass_at_1"]
+                + 0.15 * sums["humaneval_plus_direct"]["pass_at_1"]
             )
             tourn_results[cname] = {
-                "composite_64k": round(comp, 5),
+                "cap_tokens": cap_tokens,
+                "composite": round(comp, 5),
                 "gpqa_reg18_recovered": reg_ok,
                 "gpqa_anc32_kept": anc_ok,
-                "gpqa_gate50_64k": sums["gpqa_gate50"]["pass_at_1_64k"],
-                "lcb_sub40_64k": sums["livecodebench_v6_sub40"]["pass_at_1_64k"],
-                "aime25_64k": sums["aime_2025_official"]["pass_at_1_64k"],
-                "he_direct": sums["humaneval_plus_direct"]["pass_at_1_64k"],
+                "gpqa_gate50": sums["gpqa_gate50"]["pass_at_1"],
+                "lcb_sub40": sums["livecodebench_v6_sub40"]["pass_at_1"],
+                "aime25": sums["aime_2025_official"]["pass_at_1"],
+                "he_direct": sums["humaneval_plus_direct"]["pass_at_1"],
                 "gpqa_mean_tokens": sums["gpqa_gate50"]["mean_tokens"],
             }
             print(f"[TOURNAMENT {cname}] {json.dumps(tourn_results[cname])}", flush=True)
@@ -581,7 +581,7 @@ def run_worker_t2(
         winner = max(
             tourn_results,
             key=lambda k: (
-                tourn_results[k]["composite_64k"],
+                tourn_results[k]["composite"],
                 tourn_results[k]["gpqa_reg18_recovered"],
                 -tourn_results[k]["gpqa_mean_tokens"],
             ),
@@ -695,7 +695,7 @@ def run_worker_high_t(
     load_general_plugins()
     assert "LoopedQwen3_5ForCausalLM" in ModelRegistry.get_supported_archs()
 
-    cap_tokens = 24576
+    cap_tokens = CAP_TOKENS
     max_model_len = 28672
     max_num_seqs = 48 if T == 3 else 36
 
