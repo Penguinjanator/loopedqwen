@@ -763,5 +763,14 @@ class RlvrEndOfJobTest(EndOfJobChecks, RemoteJobCase):
     log = "v3_runs/stage2_rlvr/rlvr_pod.log"
 
 
+class V41EndOfJobTest(EndOfJobChecks, RemoteJobCase):
+    module = "runpod_v41_smart"
+    results = {
+        "runs/v41_progressive/stage1_sft900/ckpt_best.safetensors": "v41_progressive/runs/stage1_sft900/ckpt_best.safetensors",
+        "runs/v4_open_channel/eval_6arm/a.jsonl": "v4_open_channel/runs/eval_6arm/a.jsonl",
+    }
+    log = "v41_progressive/v41_pipeline.log"
+
+
 if __name__ == "__main__":
     unittest.main()

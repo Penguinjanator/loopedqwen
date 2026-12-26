@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from runpod_lifecycle import PodGuard
+from runpod_lifecycle import JobWatch, PodGuard, exit_trap
 from runpod_v3_eval import scp_to
 from runpod_v3_smoke import (
     read_gh_token,
@@ -302,6 +302,16 @@ sync_hf_dir "runs/v41_progressive/stage2_rlvr160" "{args.hf_out_prefix}/runs/sta
 V41_FINAL_CKPT="runs/v41_progressive/stage2_rlvr160/ckpt_final.safetensors"
 """
 
+        end_of_job = exit_trap(
+            "v41_pipeline",
+            label="v4.1-pod",
+            hf_repo=args.hf_staging_repo,
+            uploads=[
+                ("runs/v41_progressive", f"{args.hf_out_prefix}/runs", None),
+                ("runs/v4_open_channel/eval_6arm", f"{args.hf_v4_prefix}/runs/eval_6arm", None),
+            ],
+            log_dest=f"{args.hf_out_prefix}/v41_pipeline.log",
+        )
         remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
 if [ -f /etc/rp_environment ]; then set -a; source /etc/rp_environment; set +a; fi
@@ -338,40 +348,7 @@ if d.exists():
 " || true
 }}
 
-self_terminate() {{
-  local ec=$?
-  echo "$ec" > /workspace/v41_pipeline.rc
-  echo "[v4.1-pod] Exiting ($ec). Uploading final logs/checkpoints & self-terminating pod ${{RUNPOD_POD_ID}}..."
-  sync_hf_dir "runs/v41_progressive" "{args.hf_out_prefix}/runs"
-  sync_hf_dir "runs/v4_open_channel/eval_6arm" "{args.hf_v4_prefix}/runs/eval_6arm"
-  python3 -c "
-import os, json, urllib.request
-from pathlib import Path
-try:
-    from huggingface_hub import HfApi
-    lp = Path('/workspace/v41_pipeline.log')
-    if lp.exists():
-        HfApi().upload_file(path_or_fileobj=str(lp), path_in_repo='{args.hf_out_prefix}/v41_pipeline.log', repo_id='{args.hf_staging_repo}')
-except Exception as e:
-    print('log upload warn:', e)
-key = os.environ.get('RUNPOD_API_KEY', '')
-pid = os.environ.get('RUNPOD_POD_ID', '')
-if key and pid:
-    req = urllib.request.Request(
-        f'https://api.runpod.io/graphql?api_key={{key}}',
-        data=json.dumps({{'query': 'mutation(\\$id: String!) {{ podTerminate(input: {{podId: \\$id}}) }}', 'variables': {{'id': pid}}}}).encode(),
-        headers={{'Content-Type': 'application/json', 'User-Agent': 'v41-progressive-self-terminate'}},
-    )
-    try:
-        urllib.request.urlopen(req, timeout=20).read()
-        print('[v4.1-pod] Self-terminated pod', pid)
-    except Exception as e:
-        print('[v4.1-pod] Self-terminate error:', e)
-" || true
-}}
-trap 'exit 143' TERM INT
-trap self_terminate EXIT
-
+{end_of_job}
 cd /workspace/loopedqwen
 
 echo "=== STAGE 0: Install isolated /opt/vllm (vllm==0.34.0) & run MLX<->PyTorch + v4.1 Unit Gate ==="
@@ -452,14 +429,12 @@ echo "================ ALL V4.1 STAGES COMPLETE ================"
             flush=True,
         )
 
-        deadline = t_start + max_secs + 240
-        while time.time() < deadline:
-            time.sleep(60)
+        watch = JobWatch(pods, pod_id, host, port, job="v41_pipeline", max_secs=max_secs)
+        for _ in watch.polls(60):
             exists, running = pod_is_running(api_key, pod_id)
             if not exists:
-                print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} self-terminated cleanly!", flush=True)
-                pods.forget(pod_id)
-                rc = 0
+                print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} no longer exists.", flush=True)
+                rc = watch.gone()
                 break
             if not running:
                 print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} transitioned to EXITED/preempted; terminating...", flush=True)
@@ -472,7 +447,7 @@ echo "================ ALL V4.1 STAGES COMPLETE ================"
                         "ssh", "-4", "-i", str(Path.home() / ".ssh/id_ed25519"), "-p", str(port),
                         "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                         "-o", "ConnectTimeout=15", f"root@{host}",
-                        "if [ -f /workspace/v41_pipeline.rc ]; then echo DONE:$(cat /workspace/v41_pipeline.rc); fi; tail -n 5 /workspace/v41_pipeline.log 2>/dev/null || true",
+                        watch.command + "tail -n 5 /workspace/v41_pipeline.log 2>/dev/null || true",
                     ],
                     text=True,
                     timeout=30,
@@ -481,11 +456,8 @@ echo "================ ALL V4.1 STAGES COMPLETE ================"
                 print(f"[poll {(time.time()-t_start)/60:.1f}m] SSH retry ({exc})", flush=True)
                 continue
             lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-            done_rc = None
-            for ln in lines:
-                if ln.startswith("DONE:"):
-                    done_rc = int(ln.split(":", 1)[1].strip())
-            tail = " | ".join(ln for ln in lines if not ln.startswith("DONE:"))[-320:]
+            done_rc = watch.read(out)
+            tail = " | ".join(ln for ln in lines if not ln.startswith(("DONE:", "UPLOAD_FAILED:")))[-320:]
             print(f"[poll {(time.time()-t_start)/60:.1f}m] {tail}", flush=True)
             if done_rc is not None:
                 rc = done_rc
