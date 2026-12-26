@@ -13,7 +13,7 @@ Belt-and-suspenders cost & reliability guarantees:
       1. Pod-side `trap cleanup EXIT` calls RunPod GraphQL `podTerminate($RUNPOD_POD_ID)`
          the instant training finishes, crashes, or hits `timeout` — EVEN IF THIS MAC
          SLEEPS OR LOSES NETWORK.
-      2. Local `finally:` block calls `terminate_pod(api_key, pod_id)` BEFORE
+      2. Local `finally:` block terminates every pod created by this run (`PodGuard`) BEFORE
          downloading final artifacts from HuggingFace to local `runs/v3_bugopt/`.
 """
 
@@ -26,14 +26,13 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runpod_lifecycle import create_pod_once
+from runpod_lifecycle import PodGuard, create_pod_once
 from runpod_v3_smoke import (
     gql,
     read_gh_token,
     read_hf_token,
     read_runpod_key,
     ssh_run,
-    terminate_pod,
     wait_for_ssh,
 )
 
@@ -132,6 +131,7 @@ def main() -> None:
     port = 0
     rc = 1
     t_start = time.time()
+    pods = PodGuard(api_key)
     try:
         for _wait_round in range(30):
             for gpu_type, cloud_type in candidates:
@@ -152,6 +152,7 @@ def main() -> None:
                         continue
                     raise
 
+                pods.add(cand_id)
                 print(f"[train] Probing GPU & MLX-CUDA on pod {cand_id} ({gpu_type}, {cloud_type})...", flush=True)
                 try:
                     cand_host, cand_port = wait_for_ssh(api_key, cand_id, timeout_s=360)
@@ -171,19 +172,17 @@ def main() -> None:
                         pod_id, host, port = cand_id, cand_host, cand_port
                         break
                     print(f"[train] Host failed MLX-CUDA preflight on {cand_id}; terminating and trying next...", flush=True)
-                    terminate_pod(api_key, cand_id)
+                    pods.terminate(cand_id)
                 except Exception as exc:
                     print(f"[train] Preflight error on {cand_id} ({exc}); terminating and trying next...", flush=True)
-                    try:
-                        terminate_pod(api_key, cand_id)
-                    except Exception:
-                        pass
+                    pods.terminate(cand_id)
             if pod_id:
                 break
             print("[train] All GPU slots temporarily busy (eval pods finishing); retrying in 45s...", flush=True)
             time.sleep(45)
         if not pod_id:
             raise RuntimeError("No healthy MLX-CUDA GPU available on RunPod")
+        pods.tidy(pod_id)
 
         max_secs = int(args.max_hours * 3600)
         skip_1a_flag = "1" if args.skip_1a else "0"
@@ -356,7 +355,7 @@ echo "================ ALL V3 STAGE 1 + MTP COMPLETE ================"
             time.sleep(60)
             if not pod_is_alive(api_key, pod_id):
                 print(f"[poll {(time.time()-t_start)/60:.1f}m] Pod {pod_id} already self-terminated cleanly!", flush=True)
-                pod_id = None
+                pods.forget(pod_id)
                 rc = 0
                 break
             try:
@@ -389,12 +388,8 @@ echo "================ ALL V3 STAGE 1 + MTP COMPLETE ================"
                 rc = done_rc
                 break
     finally:
-        # ALWAYS terminate pod BEFORE downloading HF artifacts so zero idle GPU billing occurs
-        if pod_id and pod_is_alive(api_key, pod_id):
-            try:
-                terminate_pod(api_key, pod_id)
-            except Exception as exc:
-                print(f"[CRITICAL] Failed to terminate pod {pod_id}: {exc}", flush=True)
+        # ALWAYS terminate every pod BEFORE downloading HF artifacts so zero idle GPU billing occurs
+        pods.close()
 
     # Pull all synced checkpoints & logs back to local runs/v3_bugopt AFTER pod termination
     local_out = Path(args.local_out)
@@ -405,7 +400,7 @@ echo "================ ALL V3 STAGE 1 + MTP COMPLETE ================"
         f"from huggingface_hub import snapshot_download; "
         f"snapshot_download(repo_id='{args.hf_repo}', allow_patterns=['v3_runs/*'], local_dir='{local_out}')"
     ])
-    sys.exit(rc)
+    sys.exit(pods.exit_code(rc))
 
 
 if __name__ == "__main__":

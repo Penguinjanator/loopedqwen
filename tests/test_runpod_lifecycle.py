@@ -240,5 +240,74 @@ class LostCreateReplyTest(LauncherCase):
         self.assertIn("other", self.cloud.pods)
 
 
+def _ctrl_c(_cloud, _cmd):
+    raise KeyboardInterrupt
+
+
+class OrphanPodCase(LauncherCase):
+    """No pod may outlive a launcher that is interrupted, or that could not terminate a rejected pod."""
+
+    def check_no_orphans(self, module: str, *argv: str) -> None:
+        argv = (*argv, "--local-out", str(self.tmp / "out"))
+        with self.subTest("Ctrl-C during the preflight"):
+            self.cloud.on_ssh = _ctrl_c
+            ended, _ = self.launch(module, *argv)
+            self.assertIsInstance(ended, KeyboardInterrupt)
+            self.assertTrue(self.cloud.created)
+            self.assertEqual(self.cloud.pods, {})
+        with self.subTest("Ctrl-C while the creation request is in flight"):
+            self.cloud.create_faults = ["interrupt"]
+            ended, _ = self.launch(module, *argv)
+            self.assertIsInstance(ended, KeyboardInterrupt)
+            self.assertEqual(self.cloud.pods, {})
+        with self.subTest("a rejected pod cannot be terminated at first"):
+            self.cloud.created.clear()
+            self.cloud.pods.clear()
+            self.cloud.terminate_faults = 10  # one terminate_pod() call uses 5 tries
+
+            def reject_first_pod(cloud, cmd):
+                if len(cloud.created) == 1:
+                    return 1, ""
+                raise KeyboardInterrupt
+
+            self.cloud.on_ssh = reject_first_pod
+            ended, out = self.launch(module, *argv)
+            self.assertIsInstance(ended, KeyboardInterrupt)
+            self.assertEqual(len(self.cloud.created), 2)
+            self.assertIn("Could not terminate pod pod1", out)
+            self.assertEqual(self.cloud.pods, {})
+
+
+class PodGuardTest(LauncherCase):
+    def test_pod_that_cannot_be_terminated_is_named_last_and_fails_the_run(self) -> None:
+        from runpod_lifecycle import PodGuard
+
+        self.cloud.pods["podX"] = {"id": "podX", "name": "x"}
+        self.cloud.terminate_faults = 10**6
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            pods = PodGuard(API_KEY)
+            pods.add("podX")
+            pods.close()
+            print("download finished")
+            self.assertNotEqual(pods.exit_code(0), 0)
+        self.assertRegex(out.getvalue().splitlines()[-1], "podX is STILL RUNNING AND BILLING")
+
+    def test_pods_of_other_runs_are_left_alone(self) -> None:
+        from runpod_lifecycle import PodGuard
+
+        self.cloud.pods["other"] = {"id": "other", "name": "loopedqwen-v3-train-r00000000-1"}
+        with contextlib.redirect_stdout(io.StringIO()):
+            pods = PodGuard(API_KEY)
+            _create("runpod_v3_train")
+            pods.close()
+        self.assertEqual(list(self.cloud.pods), ["other"])
+
+
+class TrainOrphanTest(OrphanPodCase):
+    def test_no_orphans(self) -> None:
+        self.check_no_orphans("runpod_v3_train")
+
+
 if __name__ == "__main__":
     unittest.main()

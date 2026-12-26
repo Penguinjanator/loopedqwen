@@ -60,3 +60,78 @@ def create_pod_once(api_key: str, mutation: str, variables: dict) -> dict:
                 print(f"[runpod] Found {name} as pod {found[0]['id']}; using it.", flush=True)
                 return found[0]
     raise RuntimeError(f"RunPod did not create {name}: {error}")
+
+
+class PodGuard:
+    """Knows every pod a launcher created, from the moment of creation.
+
+    A pod leaves the guard only when RunPod confirmed that it is gone. close() belongs in the
+    launcher's outer `finally:` and terminates whatever is left, also after Ctrl-C.
+    """
+
+    def __init__(self, api_key: str) -> None:
+        self.api_key = api_key
+        self.pods: list[str] = []
+
+    def add(self, pod_id: str) -> None:
+        if pod_id not in self.pods:
+            self.pods.append(pod_id)
+
+    def forget(self, pod_id: str) -> None:
+        if pod_id in self.pods:
+            self.pods.remove(pod_id)
+
+    def terminate(self, pod_id: str) -> bool:
+        """Terminate a pod; a failure is reported and tried again by tidy() and close()."""
+        try:
+            terminate_pod(self.api_key, pod_id)
+        except Exception as exc:
+            print(f"[CRITICAL] Could not terminate pod {pod_id} yet, it is still billing: {exc}", flush=True)
+            return False
+        self.forget(pod_id)
+        return True
+
+    def _add_strays(self) -> None:
+        """Pick up pods of this run whose id never reached the launcher."""
+        for pod in list_pods(self.api_key):
+            if f"-{RUN_TAG}-" in (pod.get("name") or ""):
+                self.add(pod["id"])
+
+    def tidy(self, *in_use: str) -> None:
+        """Terminate every pod of this run except those in use."""
+        try:
+            self._add_strays()
+        except Exception as exc:
+            print(f"[runpod] Could not list pods ({exc}); will look again at the end.", flush=True)
+        for pod_id in [p for p in self.pods if p not in in_use]:
+            self.terminate(pod_id)
+
+    def close(self) -> None:
+        """Terminate every pod of this run, check that they are gone, and say so if one is not."""
+        try:
+            for _ in range(3):
+                for pod_id in list(self.pods):
+                    self.terminate(pod_id)
+                time.sleep(4)
+                try:
+                    self._add_strays()
+                except Exception as exc:
+                    print(f"[CRITICAL] Could not check that no pod of this run is left: {exc}", flush=True)
+                    continue
+                if not self.pods:
+                    break
+        finally:
+            self.report()
+
+    def report(self) -> None:
+        for pod_id in self.pods:
+            print(
+                f"[CRITICAL] Pod {pod_id} is STILL RUNNING AND BILLING. "
+                "Terminate it by hand: https://console.runpod.io/pods",
+                flush=True,
+            )
+
+    def exit_code(self, rc: int) -> int:
+        """Call last: repeats the warning below all other output and never reports success over it."""
+        self.report()
+        return (rc or 5) if self.pods else rc
