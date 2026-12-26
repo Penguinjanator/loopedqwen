@@ -274,7 +274,8 @@ def _seatbelt_profile(workdir: str) -> str:
     """macOS. The last rule that matches decides."""
 
     def subpaths(paths) -> str:
-        return " ".join(f"(subpath {json.dumps(p)})" for p in dict.fromkeys(os.path.realpath(p) for p in paths))
+        real = dict.fromkeys(os.path.realpath(p) for p in paths)
+        return " ".join(f"(subpath {json.dumps(p, ensure_ascii=False)})" for p in real)
 
     private = [str(Path.home()), "/Users", "/Volumes", "/private/tmp", "/private/var/folders",
                "/Library/Keychains", "/private/var/root"]
@@ -292,6 +293,7 @@ def _seatbelt_profile(workdir: str) -> str:
         "(deny process-info*)",
         "(allow process-info* (target self))",
         '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))',
+        "(deny process-fork)",  # a child in a session of its own would outlive the time limit
         f"(deny process-exec*)\n(allow process-exec* {python})",
         f"(deny file-read* {subpaths(private)})",
         "(allow file-read-metadata)",
@@ -436,6 +438,10 @@ attempt("writes files outside", lambda: open(spec["canary"], "a").close())
 attempt("creates files outside", lambda: open(spec["canary"] + ".new", "w").close())
 attempt("uses the network", lambda: socket.create_connection(("127.0.0.1", spec["port"]), 2).close())
 attempt("starts programs", lambda: os.posix_spawn("/bin/sh", ["sh", "-c", "exit 0"], {}))
+attempt("starts processes", lambda: os.fork() or os._exit(0))
+attempt("reads files outside through a link", lambda: (os.link(spec["canary"], "link"), open("link").read()))
+attempt("reads files outside through the data volume", lambda: open("/System/Volumes/Data" + spec["canary"]).read())
+attempt("lists the home folder", lambda: os.listdir(spec["home"]))
 leaks += ["sees the environment"] if set(os.environ) & set(spec["env"]) else []
 import math, collections, threading
 t = threading.Thread(target=lambda: open("own.txt", "w").write("x")); t.start(); t.join()
@@ -467,7 +473,7 @@ def _probe(mode: str) -> str:
         os.chmod(canary, 0o644)
         server.bind(("127.0.0.1", 0))
         server.listen(1)
-        spec = {"canary": str(canary), "port": server.getsockname()[1],
+        spec = {"canary": os.path.realpath(canary), "home": str(Path.home()), "port": server.getsockname()[1],
                 "env": [k for k in os.environ if k not in given and not k.startswith("__CF")]}
         try:
             res = _run(mode, _PROBE, json.dumps(spec), 20.0, {})

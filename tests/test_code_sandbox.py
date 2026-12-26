@@ -154,7 +154,7 @@ def test_a_leaking_sandbox_is_refused(monkeypatch):
         pytest.skip("uses the launcher without its Linux part")
     monkeypatch.setattr(code_sandbox, "_mode", None)
     monkeypatch.setattr(code_sandbox, "_candidate_modes", lambda: ["none"])
-    with pytest.raises(code_sandbox.SandboxUnavailable, match="reads files outside.*uses the network"):
+    with pytest.raises(code_sandbox.SandboxUnavailable, match="reads files outside.*uses the network.*starts processes.*home"):
         code_sandbox.require_sandbox()
 
 
@@ -168,7 +168,7 @@ def test_seatbelt_profile_closes_what_it_must(monkeypatch, tmp_path):
     assert f'(subpath "{tmp_path}/home")' in text[deny_read:] and f'(subpath "{tmp_path}/hf")' in text[deny_read:]
     assert text.index("(allow file-read* ") > deny_read
     assert text.index("(deny file-write*)") < text.index("(allow file-write* ")
-    for rule in ("(deny network*)", "(deny process-exec*)", "(deny mach-lookup)"):
+    for rule in ("(deny network*)", "(deny process-fork)", "(deny process-exec*)", "(deny mach-lookup)"):
         assert rule in text
 
 
