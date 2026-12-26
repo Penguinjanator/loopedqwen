@@ -140,7 +140,7 @@ def valid_python_blocks(answer: str, require_python: bool = False) -> bool:
             return False
         try:
             ast.parse(code)
-        except SyntaxError:
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
             return False
     return True
 

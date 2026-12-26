@@ -200,3 +200,16 @@ def test_mac_mini_script_does_not_grade_unfinished_reasoning(mini):
         assert not grade("", True, "length")
         assert grade(answer, True, "stop") and grade(answer, True, "length")
         assert grade(f"Hm</think>{answer}", False, "stop")
+
+
+@pytest.mark.parametrize("code", ["x = 1" + "+1" * 50_000, "x = " + "-" * 200_000 + "1", "print(1)  # a comment \ud800"],
+                         ids=["long sum", "many signs", "broken character"])
+def test_code_that_the_parser_gives_up_on_is_wrong_not_fatal(code):
+    from scripts.build_v3_dataset import _has_valid_python
+    from scripts.distill_qwen4_hard_frontier import _verify_codeforces_stdio
+    from scripts.fetch_hf_qwen38_traces import valid_python_blocks
+
+    fenced = f"```python\n{code}\n```"
+    assert _verify_codeforces_stdio([{"input": "", "output": "1"}], f"plan</think>\n{fenced}") == (False, "syntax_error")
+    assert not _has_valid_python(fenced)
+    assert not valid_python_blocks(fenced)

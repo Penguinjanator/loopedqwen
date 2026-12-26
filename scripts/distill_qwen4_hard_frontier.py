@@ -110,7 +110,7 @@ def _verify_codeforces_stdio(tests: List[Dict[str, str]], full_text: str, timeou
         return False, "empty_code"
     try:
         compile(code, "<cf_cand>", "exec")
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False, "syntax_error"
 
     for t_idx, tc in enumerate(tests[:6]):

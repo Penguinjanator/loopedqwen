@@ -207,7 +207,7 @@ def _has_valid_python(answer: str) -> bool:
             continue
         try:
             ast.parse(b)
-        except SyntaxError:
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
             return False
     return True
 
