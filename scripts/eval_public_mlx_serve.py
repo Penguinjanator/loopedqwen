@@ -19,7 +19,6 @@ import argparse
 import concurrent.futures
 import json
 import re
-import subprocess
 import sys
 import threading
 import time
@@ -41,6 +40,7 @@ from scripts.eval_public_coding import (
     grade_aime,
     grade_humaneval_plus,
     grade_livecodebench,
+    run_test_program,
 )
 
 
@@ -68,16 +68,7 @@ def grade_mbpp_plus(item: dict, code: Optional[str], timeout_s: float = 10.0) ->
         + item["test"]
         + "\n"
     )
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", full_src],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-        )
-        return proc.returncode == 0
-    except Exception:
-        return False
+    return run_test_program(full_src, timeout_s=timeout_s) is not None
 
 
 def build_gpqa_prompt(item: dict) -> str:

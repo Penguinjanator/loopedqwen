@@ -170,6 +170,8 @@ mkdir -p /workspace/loopedqwen/data/public_benchmarks /workspace/loopedqwen/runs
             "vllm_looped_qwen38/vllm_looped_qwen38/modeling_looped_qwen3_5.py",
             "vllm_looped_qwen38/vllm_looped_qwen38/worker_ext.py",
             "scripts/eval_public_coding.py",
+            "scripts/eval_public_mlx_serve.py",
+            "scripts/vllm_eval_grid.py",
             "scripts/vllm_eval_uncapped.py",
             "scripts/vllm_verify_v31.py",
             "data/aime.parquet",

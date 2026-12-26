@@ -88,6 +88,33 @@ def _limit_child_memory() -> None:
             pass
 
 
+def run_test_program(source: str, stdin: str = "", timeout_s: float = 8.0) -> Optional[str]:
+    """Run a complete test program. Returns what it printed, or None if it failed or took too long.
+
+    The program goes into a file: Linux refuses a command argument above 128 KiB, and the tests of
+    some HumanEval+ items are longer. An OSError is trouble with this machine, not with the answer,
+    so it is raised and not graded.
+    """
+    with tempfile.TemporaryDirectory(prefix="grade_") as td:
+        script = Path(td) / "main.py"
+        script.write_text(source, encoding="utf-8", errors="surrogatepass")
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(script)],
+                input=stdin,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                start_new_session=True,
+                env=_child_python_env(),
+                preexec_fn=_limit_child_memory if sys.platform.startswith("linux") else None,
+            )
+        except subprocess.TimeoutExpired:
+            return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
 def grade_humaneval_plus(item: dict, code: Optional[str], timeout_s: float = 8.0) -> bool:
     if not code:
         return False
@@ -106,19 +133,7 @@ def grade_humaneval_plus(item: dict, code: Optional[str], timeout_s: float = 8.0
         )
     else:
         full_src = item["prompt"] + code + "\n\n" + item["test"] + f"\ncheck({ep})\n"
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", full_src],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            start_new_session=True,
-            env=_child_python_env(),
-            preexec_fn=_limit_child_memory if sys.platform.startswith("linux") else None,
-        )
-        return proc.returncode == 0
-    except Exception:
-        return False
+    return run_test_program(full_src, timeout_s=timeout_s) is not None
 
 
 def decode_lcb_tests(item: dict) -> list[dict]:
@@ -167,54 +182,19 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
             + "    if isinstance(_got, tuple): _got = list(_got)\n"
             + "    assert _got == _exp, f'{_got!r} != {_exp!r}'\n"
         )
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-c", runner],
-                input=json.dumps(tests),
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                start_new_session=True,
-                env=_child_python_env(),
-                preexec_fn=_limit_child_memory if sys.platform.startswith("linux") else None,
-            )
-            return proc.returncode == 0
-        except Exception:
-            return False
+        return run_test_program(runner, json.dumps(tests), timeout_s) is not None
 
-    # stdin/stdout test execution (write once to temp file, verify all public+private cases)
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
-        tf.write(LCB_IMPORTS + code + "\n")
-        script_path = tf.name
-    try:
-        per_case_to = min(3.0, timeout_s)
-        deadline = time.perf_counter() + timeout_s
-        for tc in tests:
-            rem = deadline - time.perf_counter()
-            if rem <= 0.1:
-                return False
-            proc = subprocess.run(
-                [sys.executable, script_path],
-                input=tc["input"],
-                capture_output=True,
-                text=True,
-                timeout=min(per_case_to, rem),
-                start_new_session=True,
-                env=_child_python_env(),
-                preexec_fn=_limit_child_memory if sys.platform.startswith("linux") else None,
-            )
-            if proc.returncode != 0:
-                return False
-            if _norm_stdout(proc.stdout) != _norm_stdout(tc["output"]):
-                return False
-        return True
-    except Exception:
-        return False
-    finally:
-        try:
-            Path(script_path).unlink(missing_ok=True)
-        except Exception:
-            pass
+    # stdin/stdout test execution (all public+private cases)
+    source = LCB_IMPORTS + code + "\n"
+    deadline = time.perf_counter() + timeout_s
+    for tc in tests:
+        rem = deadline - time.perf_counter()
+        if rem <= 0.1:
+            return False
+        printed = run_test_program(source, tc["input"], min(3.0, timeout_s, rem))
+        if printed is None or _norm_stdout(printed) != _norm_stdout(tc["output"]):
+            return False
+    return True
 
 
 def build_aime_prompt(item: dict) -> str:

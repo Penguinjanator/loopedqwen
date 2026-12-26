@@ -43,6 +43,7 @@ from scripts.eval_public_coding import (
     grade_aime,
     grade_humaneval_plus,
     grade_livecodebench,
+    run_test_program,
 )
 from scripts.eval_public_mlx_serve import (
     build_gpqa_prompt,
@@ -90,11 +91,7 @@ def grade_humanevalfix(item: dict, code: Optional[str], timeout_s: float = 8.0) 
         )
     else:
         full_src = setup + "\n" + item["declaration"] + code + "\n\n" + item["test"] + "\n"
-    try:
-        proc = subprocess.run([sys.executable, "-I", "-c", full_src], capture_output=True, text=True, timeout=timeout_s)
-        return proc.returncode == 0
-    except Exception:
-        return False
+    return run_test_program(full_src, timeout_s=timeout_s) is not None
 
 
 def build_mmlu_pro_prompt(item: dict) -> str:
