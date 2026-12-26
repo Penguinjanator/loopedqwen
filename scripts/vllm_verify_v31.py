@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Hot-Swap vLLM Verification Pipeline for Looped Qwen3.8-27B `v3.1` + `LoopCD-Hidden` (`T=2, 3, 4`).
 
+All workers cut answers off at `CAP_TOKENS` = 24,576 (`24k`). The stored Stage A results of
+`ckpt_200` and `ckpt_300` were measured with an earlier cap of 65,536.
+
 Executes in 3 isolated per-depth workers (`T=2`, `T=3`, `T=4`) using zero-restart in-place
 CUDA-Graph hot-swapping (`reload_loop_adapters` in `0.2s`, `set_loop_cd_omega` in `0.001s`):
 
-  * **Worker `T=2` (`cap=65,536` = `64k`, `ref=first`):**
+  * **Worker `T=2` (`ref=first`):**
     1. **Stage A — `v3.1` Checkpoint Tournament (`ckpt_200` vs `ckpt_300` vs `ckpt_400`, `ω=0`):**
        Evaluates `gpqa_gate50` (`18` exact `v3`-regressed items + `32` anchors), `livecodebench_v6_sub40`,
        `aime_2025_official` (`n=30`), and `humaneval_plus_direct` (`n=164`). Selects `W*`.
@@ -17,11 +20,11 @@ CUDA-Graph hot-swapping (`reload_loop_adapters` in `0.2s`, `set_loop_cd_omega` i
        Copies `humaneval_plus_direct_v31_T2` (`+0/-0` zero Direct regression guaranteed) and evaluates
        all 6 thinking suites (`n=198` full GPQA, `LCB 60`, `AIME 24/25`, `HEFix 164`, `MMLU 100`) at `ω=0.25`.
 
-  * **Worker `T=3` (`96` layers, `cap=49,152` = `48k`, `ref=prev`):**
+  * **Worker `T=3` (`96` layers, `ref=prev`):**
     Evaluates `W*` unguided (`v31_T3`, `ω=0`) vs gentler higher-depth `LoopCD` (`v31_T3_cd015`, `ω=0.15, prev`)
     across `gpqa_gate50`, `livecodebench_v6_sub40`, `aime_2024_official`, `aime_2025_official`, and `humanevalfix_think` (`n=100`).
 
-  * **Worker `T=4` (`112` layers — `v3.1`'s native `T_max=4`, `cap=49,152` = `48k`, `ref=prev`):**
+  * **Worker `T=4` (`112` layers — `v3.1`'s native `T_max=4`, `ref=prev`):**
     Evaluates `W*` unguided (`v31_T4`, `ω=0`) vs gentler higher-depth `LoopCD` (`v31_T4_cd015`, `ω=0.15, prev`)
     across the exact same 5 high-depth suites.
 """
@@ -44,12 +47,30 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from code_sandbox import require_sandbox
 from vllm_eval_uncapped import (
     aggregate_uncapped_scoreboard,
+    blank_unmeasured,
     build_prompt_for,
     download_parquet_cached,
     grade_item_for,
+    limit_counts,
+    limit_text,
 )
+from scripts.run_identity import (
+    GRADING,
+    TRUST_UNRECORDED_HELP,
+    checkpoint_id,
+    content_id,
+    differences,
+    finished_or_set_aside,
+    is_of_run,
+    read_rows,
+    summary_row,
+)
+from scripts.vllm_eval_grid import answers_identity
+
+CAP_TOKENS = 24576
 
 GPQA_REG_INDICES: List[int] = [
     30, 38, 64, 81, 83, 84, 90, 98, 101, 102, 111, 119, 130, 133, 141, 143, 173, 189
@@ -142,6 +163,11 @@ def run_suite_group(
     api,
     hf_repo: str,
     hf_out_prefix: str,
+    model_id: str,
+    ckpt: str,
+    omega: float,
+    cd_ref: str,
+    trust_unrecorded: bool,
     preseeded: Optional[Dict[str, Dict[int, dict]]] = None,
 ) -> Dict[str, dict]:
     from vllm import SamplingParams
@@ -151,35 +177,31 @@ def run_suite_group(
     suite_reused: Dict[str, Dict[int, dict]] = {}
     active_suites: List[str] = []
     summaries: Dict[str, dict] = {}
+    identities: Dict[str, Dict[str, Any]] = {}
 
     for sname, cfg in suites.items():
         out_f = out_dir / f"{sname}_{tag}.jsonl"
-        if out_f.exists():
-            existing = [json.loads(l) for l in out_f.read_text().split("\n") if l.strip()]
-            sums = [r for r in existing if r.get("summary")]
-            if sums:
-                print(f"[skip] {sname} {tag} already completed!", flush=True)
-                summaries[sname] = sums[-1]
-                continue
+        canon = _canonical_suite_for_grader(sname)
+        identities[sname] = answers_identity(
+            model_id, ckpt, T, cfg, [(i, build_prompt_for(canon, it)) for i, it in cfg["indexed_items"]],
+            contrast=(omega if cfg["thinking"] else 0.0, cd_ref, True),
+        )
+        if finished_or_set_aside(out_f, identities[sname], trust_unrecorded=trust_unrecorded):
+            print(f"[skip] {sname} {tag} already completed!", flush=True)
+            summaries[sname] = summary_row(out_f)
+            continue
 
         active_suites.append(sname)
         reused: Dict[int, dict] = dict(preseeded.get(sname, {}))
-        sp_file = out_dir / f"{sname}_{tag}.stream.jsonl"
-        if sp_file.exists():
-            for line in sp_file.read_text().split("\n"):
-                if not line.strip():
-                    continue
-                try:
-                    r = json.loads(line)
-                    if "i" in r and "passed_64k" in r:
-                        reused[int(r["i"])] = r
-                except Exception:
-                    continue
+        for r in read_rows(out_dir / f"{sname}_{tag}.stream.jsonl"):
+            if "i" in r and "passed_64k" in r and is_of_run(
+                r, content_id(identities[sname]), trust_unrecorded=trust_unrecorded
+            ):
+                reused[int(r["i"])] = r
         suite_reused[sname] = reused
 
         indexed_items: List[Tuple[int, dict]] = cfg["indexed_items"]
         thinking = bool(cfg["thinking"])
-        canon = _canonical_suite_for_grader(sname)
         n_queued = 0
         for pos_idx, (orig_i, it) in enumerate(indexed_items):
             if orig_i in reused:
@@ -247,7 +269,7 @@ def run_suite_group(
             finish_24k = "length"
 
         tail_snip = raw_full.rpartition("</think>")[2][-240:] if "</think>" in raw_full else raw_full[-240:]
-        return {
+        return blank_unmeasured({
             "suite": sname,
             "T": T,
             "tag": tag,
@@ -260,7 +282,8 @@ def run_suite_group(
             "finish_64k": finish_64k,
             "finish": finish_full,
             "tail": tail_snip,
-        }
+            "run": content_id(identities[sname]),
+        })
 
     gen_results: Dict[Tuple[str, int], dict] = {}
     dt_all = 0.0
@@ -336,12 +359,10 @@ def run_suite_group(
             r["suite"] = sname
             r["T"] = T
             r["tag"] = tag
+            r["run"] = content_id(identities[sname])
+        rows = [blank_unmeasured(r) for r in rows]
         n_tot = len(rows)
-        p24 = sum(bool(r["passed_24k"]) for r in rows)
-        p64 = sum(bool(r["passed_64k"]) for r in rows)
         p80 = sum(bool(r["passed"]) for r in rows)
-        c24 = sum(r["finish_24k"] == "length" for r in rows)
-        c64 = sum(r["finish_64k"] == "length" for r in rows)
         c80 = sum(r["finish"] == "length" for r in rows)
         mean_tok = sum(int(r["tokens"]) for r in rows) / max(1, n_tot)
         summary = {
@@ -350,24 +371,19 @@ def run_suite_group(
             "T": T,
             "tag": tag,
             "n": n_tot,
-            "passed_24k": p24,
-            "pass_at_1_24k": round(p24 / max(1, n_tot), 4),
-            "cap_hits_24k": c24,
-            "passed_64k": p64,
-            "pass_at_1_64k": round(p64 / max(1, n_tot), 4),
-            "cap_hits_64k": c64,
+            **limit_counts(rows),
             "passed": p80,
             "pass_at_1": round(p80 / max(1, n_tot), 4),
             "cap_hits": c80,
             "mean_tokens": round(mean_tok, 1),
             "combined_wall_sec": round(dt_all, 1),
+            "identity": identities[sname],
         }
         out_f = out_dir / f"{sname}_{tag}.jsonl"
         out_f.write_text("\n".join(json.dumps(r) for r in rows + [summary]) + "\n")
         summaries[sname] = summary
         print(
-            f"[RESULT {tag}] {sname}: 24k={p24}/{n_tot} ({100*p24/n_tot:.1f}%) | "
-            f"64k={p64}/{n_tot} ({100*p64/n_tot:.1f}%, {c64} caps) | mean_tok={mean_tok:.1f}",
+            f"[RESULT {tag}] {sname}: {limit_text(summary)} | mean_tok={mean_tok:.1f}",
             flush=True,
         )
         if api is not None:
@@ -396,6 +412,56 @@ def load_rows_map(jsonl_path: Path) -> Dict[int, dict]:
     return out
 
 
+def copy_under_tag(src: Path, dst: Path, tag: str, *, trust_unrecorded: bool) -> bool:
+    """Enter finished results under a second tag with the same settings. False if they are there already."""
+    summary = summary_row(src)
+    if summary is None or finished_or_set_aside(
+        dst, summary.get("identity") or {}, trust_unrecorded=trust_unrecorded
+    ):
+        return False
+    dst.write_text("\n".join(json.dumps({**r, "tag": tag}) for r in read_rows(src)) + "\n")
+    return True
+
+
+def tournament_identity(ckpts: Dict[str, str], model_id: str, suites: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    return {
+        "checkpoints": {name: checkpoint_id(path) for name, path in sorted(ckpts.items())},
+        "suites": {
+            sname: content_id(answers_identity(
+                model_id, "none", 2, cfg,
+                [(i, build_prompt_for(_canonical_suite_for_grader(sname), it)) for i, it in cfg["indexed_items"]],
+            ))
+            for sname, cfg in suites.items()
+        },
+    }
+
+
+def tournament_checkpoints(ckpt_dir: Path) -> Dict[str, str]:
+    paths = {f"ckpt_{s}": ckpt_dir / f"ckpt_{s}.safetensors" for s in (200, 300, 400)}
+    return {name: str(p.resolve()) for name, p in paths.items() if p.exists()}
+
+
+def t2_is_finished(out_dir: Path, ckpt_dir: Path, model_id: str, *, trust_unrecorded: bool) -> bool:
+    """Whether the T=2 stage was completed with this model, and its tournament with the checkpoints of now."""
+    current = {name: checkpoint_id(path) for name, path in tournament_checkpoints(ckpt_dir).items()}
+    tf = out_dir / "tournament_v31.json"
+    tournament = json.loads(tf.read_text()).get("identity") if tf.exists() else None
+    if tournament and tournament["checkpoints"] != current:
+        return False
+    for name in ("mmlu_pro_500_v31_T2_cd025", "gpqa_diamond_full_v31_T2"):
+        summary = summary_row(out_dir / f"{name}.jsonl")
+        if summary is None:
+            return False
+        identity = summary.get("identity")
+        if identity is None:
+            if not trust_unrecorded:
+                return False
+        elif (identity["checkpoint"] not in current.values()
+              or (identity["model"], identity["grading"]) != (model_id, GRADING)):
+            return False
+    return True
+
+
 def run_worker_t2(
     *,
     model_id: str,
@@ -404,6 +470,7 @@ def run_worker_t2(
     cache_dir: Path,
     hf_repo: str,
     hf_out_prefix: str,
+    trust_unrecorded: bool = False,
 ) -> None:
     from transformers import AutoTokenizer
     from vllm import LLM, ModelRegistry, SamplingParams
@@ -412,16 +479,10 @@ def run_worker_t2(
     load_general_plugins()
     assert "LoopedQwen3_5ForCausalLM" in ModelRegistry.get_supported_archs()
 
-    ckpts = {
-        "ckpt_200": str((ckpt_dir / "ckpt_200.safetensors").resolve()),
-    }
-    for s in (300, 400):
-        p = ckpt_dir / f"ckpt_{s}.safetensors"
-        if p.exists():
-            ckpts[f"ckpt_{s}"] = str(p.resolve())
-    assert Path(ckpts["ckpt_200"]).exists(), f"Missing ckpt_200 at {ckpts['ckpt_200']}"
+    ckpts = tournament_checkpoints(ckpt_dir)
+    assert "ckpt_200" in ckpts, f"Missing ckpt_200 in {ckpt_dir}"
 
-    cap_tokens = 24576
+    cap_tokens = CAP_TOKENS
     max_model_len = 28672
     max_num_seqs = 64
 
@@ -482,8 +543,11 @@ def run_worker_t2(
     }
 
     tf = out_dir / "tournament_v31.json"
-    if tf.exists():
-        tourn_payload = json.loads(tf.read_text())
+    tourn_identity = tournament_identity(ckpts, model_id, stage_a_suites)
+    tourn_payload = json.loads(tf.read_text()) if tf.exists() else {}
+    if tourn_payload and (
+        not differences(tourn_payload["identity"], tourn_identity) if "identity" in tourn_payload else trust_unrecorded
+    ):
         winner = tourn_payload["winner"]
         print(f"\n>>> [TOURNAMENT CACHED WINNER] {winner} <<<\n", flush=True)
     else:
@@ -497,24 +561,26 @@ def run_worker_t2(
                 llm=llm, tok=tok, tag=tag_c, T=2, suites=stage_a_suites,
                 max_model_len=max_model_len, max_num_seqs=max_num_seqs,
                 out_dir=out_dir, api=api, hf_repo=hf_repo, hf_out_prefix=hf_out_prefix,
+                model_id=model_id, ckpt=ckpts[cname], omega=0.0, cd_ref="first", trust_unrecorded=trust_unrecorded,
             )
             gpqa_rows = load_rows_map(out_dir / f"gpqa_gate50_{tag_c}.jsonl")
-            reg_ok = sum(bool(gpqa_rows[i]["passed_64k"]) for i in reg_set if i in gpqa_rows)
-            anc_ok = sum(bool(r["passed_64k"]) for i, r in gpqa_rows.items() if i not in reg_set)
+            reg_ok = sum(bool(gpqa_rows[i]["passed"]) for i in reg_set if i in gpqa_rows)
+            anc_ok = sum(bool(r["passed"]) for i, r in gpqa_rows.items() if i not in reg_set)
             comp = (
-                0.35 * sums["gpqa_gate50"]["pass_at_1_64k"]
-                + 0.30 * sums["livecodebench_v6_sub40"]["pass_at_1_64k"]
-                + 0.20 * sums["aime_2025_official"]["pass_at_1_64k"]
-                + 0.15 * sums["humaneval_plus_direct"]["pass_at_1_64k"]
+                0.35 * sums["gpqa_gate50"]["pass_at_1"]
+                + 0.30 * sums["livecodebench_v6_sub40"]["pass_at_1"]
+                + 0.20 * sums["aime_2025_official"]["pass_at_1"]
+                + 0.15 * sums["humaneval_plus_direct"]["pass_at_1"]
             )
             tourn_results[cname] = {
-                "composite_64k": round(comp, 5),
+                "cap_tokens": cap_tokens,
+                "composite": round(comp, 5),
                 "gpqa_reg18_recovered": reg_ok,
                 "gpqa_anc32_kept": anc_ok,
-                "gpqa_gate50_64k": sums["gpqa_gate50"]["pass_at_1_64k"],
-                "lcb_sub40_64k": sums["livecodebench_v6_sub40"]["pass_at_1_64k"],
-                "aime25_64k": sums["aime_2025_official"]["pass_at_1_64k"],
-                "he_direct": sums["humaneval_plus_direct"]["pass_at_1_64k"],
+                "gpqa_gate50": sums["gpqa_gate50"]["pass_at_1"],
+                "lcb_sub40": sums["livecodebench_v6_sub40"]["pass_at_1"],
+                "aime25": sums["aime_2025_official"]["pass_at_1"],
+                "he_direct": sums["humaneval_plus_direct"]["pass_at_1"],
                 "gpqa_mean_tokens": sums["gpqa_gate50"]["mean_tokens"],
             }
             print(f"[TOURNAMENT {cname}] {json.dumps(tourn_results[cname])}", flush=True)
@@ -522,12 +588,12 @@ def run_worker_t2(
         winner = max(
             tourn_results,
             key=lambda k: (
-                tourn_results[k]["composite_64k"],
+                tourn_results[k]["composite"],
                 tourn_results[k]["gpqa_reg18_recovered"],
                 -tourn_results[k]["gpqa_mean_tokens"],
             ),
         )
-        tourn_payload = {"winner": winner, "checkpoints": tourn_results}
+        tourn_payload = {"winner": winner, "checkpoints": tourn_results, "identity": tourn_identity}
         tf.write_text(json.dumps(tourn_payload, indent=2) + "\n")
         print(f"\n>>> [TOURNAMENT WINNER] {winner}: {json.dumps(tourn_results[winner])} <<<\n", flush=True)
         if api is not None:
@@ -577,17 +643,14 @@ def run_worker_t2(
         llm=llm, tok=tok, tag="v31_T2", T=2, suites=full_t2_suites,
         max_model_len=max_model_len, max_num_seqs=max_num_seqs,
         out_dir=out_dir, api=api, hf_repo=hf_repo, hf_out_prefix=hf_out_prefix,
+        model_id=model_id, ckpt=ckpts[winner], omega=0.0, cd_ref="first", trust_unrecorded=trust_unrecorded,
         preseeded=pre_b1,
     )
 
     # Stage B2: W* + Thinking-Gated LoopCD (omega=0.25 on <think>, omega=0.0 on Direct!)
     he_src = out_dir / "humaneval_plus_direct_v31_T2.jsonl"
     he_dst = out_dir / "humaneval_plus_direct_v31_T2_cd025.jsonl"
-    if he_src.exists() and not he_dst.exists():
-        lines = [json.loads(l) for l in he_src.read_text().split("\n") if l.strip()]
-        for r in lines:
-            r["tag"] = "v31_T2_cd025"
-        he_dst.write_text("\n".join(json.dumps(r) for r in lines) + "\n")
+    if copy_under_tag(he_src, he_dst, "v31_T2_cd025", trust_unrecorded=trust_unrecorded):
         if api is not None:
             api.upload_file(path_or_fileobj=str(he_dst), path_in_repo=f"{hf_out_prefix}/{he_dst.name}", repo_id=hf_repo)
 
@@ -602,11 +665,7 @@ def run_worker_t2(
     for sub_sname in ("gpqa_gate50", "livecodebench_v6_sub40"):
         s_src = out_dir / f"{sub_sname}_{w_tag_a}.jsonl"
         s_dst = out_dir / f"{sub_sname}_v31_T2.jsonl"
-        if s_src.exists() and not s_dst.exists():
-            s_lines = [json.loads(l) for l in s_src.read_text().split("\n") if l.strip()]
-            for r in s_lines:
-                r["tag"] = "v31_T2"
-            s_dst.write_text("\n".join(json.dumps(r) for r in s_lines) + "\n")
+        if copy_under_tag(s_src, s_dst, "v31_T2", trust_unrecorded=trust_unrecorded):
             if api is not None:
                 api.upload_file(path_or_fileobj=str(s_dst), path_in_repo=f"{hf_out_prefix}/{s_dst.name}", repo_id=hf_repo)
 
@@ -615,6 +674,7 @@ def run_worker_t2(
         llm=llm, tok=tok, tag="v31_T2_cd025", T=2, suites=think_t2_cd_suites,
         max_model_len=max_model_len, max_num_seqs=max_num_seqs,
         out_dir=out_dir, api=api, hf_repo=hf_repo, hf_out_prefix=hf_out_prefix,
+        model_id=model_id, ckpt=ckpts[winner], omega=0.25, cd_ref="first", trust_unrecorded=trust_unrecorded,
     )
 
 
@@ -628,6 +688,7 @@ def run_worker_high_t(
     cache_dir: Path,
     hf_repo: str,
     hf_out_prefix: str,
+    trust_unrecorded: bool = False,
 ) -> None:
     from transformers import AutoTokenizer
     from vllm import LLM, ModelRegistry, SamplingParams
@@ -641,7 +702,7 @@ def run_worker_high_t(
     load_general_plugins()
     assert "LoopedQwen3_5ForCausalLM" in ModelRegistry.get_supported_archs()
 
-    cap_tokens = 24576
+    cap_tokens = CAP_TOKENS
     max_model_len = 28672
     max_num_seqs = 48 if T == 3 else 36
 
@@ -706,6 +767,7 @@ def run_worker_high_t(
         llm=llm, tok=tok, tag=f"v31_T{T}", T=T, suites=high_suites,
         max_model_len=max_model_len, max_num_seqs=max_num_seqs,
         out_dir=out_dir, api=api, hf_repo=hf_repo, hf_out_prefix=hf_out_prefix,
+        model_id=model_id, ckpt=ckpt_path, omega=0.0, cd_ref="prev", trust_unrecorded=trust_unrecorded,
     )
 
     om_tag = f"v31_T{T}_cd{int(round(omega_hi * 100)):03d}"
@@ -714,6 +776,7 @@ def run_worker_high_t(
         llm=llm, tok=tok, tag=om_tag, T=T, suites=high_suites,
         max_model_len=max_model_len, max_num_seqs=max_num_seqs,
         out_dir=out_dir, api=api, hf_repo=hf_repo, hf_out_prefix=hf_out_prefix,
+        model_id=model_id, ckpt=ckpt_path, omega=omega_hi, cd_ref="prev", trust_unrecorded=trust_unrecorded,
     )
 
 
@@ -726,7 +789,9 @@ def main() -> None:
     ap.add_argument("--hf-out-prefix", default="v3_runs/vllm_eval_v31")
     ap.add_argument("--worker-depth", type=int, default=0)
     ap.add_argument("--omega-hi", type=float, default=0.15)
+    ap.add_argument("--trust-unrecorded", action="store_true", help=TRUST_UNRECORDED_HELP)
     args = ap.parse_args()
+    require_sandbox()
 
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -738,6 +803,7 @@ def main() -> None:
         run_worker_t2(
             model_id=args.model, ckpt_dir=ckpt_dir, out_dir=out_dir,
             cache_dir=cache_dir, hf_repo=args.hf_repo, hf_out_prefix=args.hf_out_prefix,
+            trust_unrecorded=args.trust_unrecorded,
         )
         return
     if args.worker_depth in (3, 4):
@@ -745,11 +811,12 @@ def main() -> None:
             T=args.worker_depth, omega_hi=args.omega_hi,
             model_id=args.model, ckpt_dir=ckpt_dir, out_dir=out_dir,
             cache_dir=cache_dir, hf_repo=args.hf_repo, hf_out_prefix=args.hf_out_prefix,
+            trust_unrecorded=args.trust_unrecorded,
         )
         return
 
     for T in (2, 3, 4):
-        if T == 2 and (out_dir / "mmlu_pro_500_v31_T2_cd025.jsonl").exists() and (out_dir / "gpqa_diamond_full_v31_T2.jsonl").exists():
+        if T == 2 and t2_is_finished(out_dir, ckpt_dir, args.model, trust_unrecorded=args.trust_unrecorded):
             print("[skip] Worker T=2 already 100% completed; jumping directly to T=3/4!", flush=True)
             continue
         env = os.environ.copy()
@@ -768,7 +835,7 @@ def main() -> None:
             "--hf-out-prefix", args.hf_out_prefix,
             "--worker-depth", str(T),
             "--omega-hi", str(args.omega_hi),
-        ]
+        ] + ["--trust-unrecorded"] * args.trust_unrecorded
         rc = subprocess.call(cmd, env=env)
         if rc != 0:
             raise SystemExit(f"v3.1 worker T={T} exited with code {rc}")

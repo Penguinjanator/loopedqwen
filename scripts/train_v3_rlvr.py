@@ -14,7 +14,7 @@ compete for GPU memory:
        tasks where Stock `T=1` fails (`pass_t1 == False`).
     3. Generates `G=6` on-policy group rollouts per prompt across `T=2` (70%) and
        `T=3` (30%), covering both `<think>` (75%) and Direct `enable_thinking=False` (25%).
-    4. Executes every candidate solution in an isolated Python subprocess (`timeout=3.5s`)
+    4. Executes every candidate solution in the sandbox of `code_sandbox.py` (`timeout=3.5s`)
        and computes leave-one-out RLOO / GSPO advantages with:
          - `+1.00` unit-test pass reward
          - `+0.30` depth-contrastive bonus (`T=2/3` passes where `T=1` failed)
@@ -39,7 +39,6 @@ import os
 import random
 import subprocess
 import sys
-import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
@@ -66,6 +65,7 @@ def _extract_last_boxed_int(text: str) -> Optional[int]:
 
 
 def verify_rlvr_item(problem: dict, raw_text: str, thinking: bool, timeout_s: float = 3.5) -> Tuple[bool, str]:
+    from code_sandbox import run_tests
     from distill_v3_direct import extract_python_code, verify_problem_solution
 
     if thinking:
@@ -92,21 +92,8 @@ def verify_rlvr_item(problem: dict, raw_text: str, thinking: bool, timeout_s: fl
         return False, "empty_code"
 
     if harness == "bugfix":
-        script = f"{code}\n\n{problem['test_code']}\n"
-        with tempfile.TemporaryDirectory(prefix="v3_bf_") as td:
-            p = Path(td) / "run_bf.py"
-            p.write_text(script)
-            try:
-                proc = subprocess.run(
-                    [sys.executable, "-I", str(p)],
-                    cwd=td,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_s,
-                )
-                return (proc.returncode == 0), ("ok" if proc.returncode == 0 else "assert_fail")
-            except Exception as exc:
-                return False, str(exc)[:80]
+        res = run_tests(f"{code}\n\n{problem['test_code']}\n", timeout_s=timeout_s)
+        return res.ok, ("ok" if res.ok else res.stopped or "assert_fail")
 
     return verify_problem_solution(problem, code, timeout_s=timeout_s)
 
@@ -486,6 +473,10 @@ def run_rollout_phase(args: argparse.Namespace) -> Path:
     if rollout_file.exists() and rollout_file.stat().st_size > 4096 and not args.overwrite_rollouts:
         print(f"[rlvr-rollouts] Reusing existing {rollout_file}", flush=True)
         return rollout_file
+
+    from code_sandbox import require_sandbox
+
+    require_sandbox()  # before the GPU is used
 
     rng = random.Random(args.seed)
     pool_rows = [json.loads(l) for l in Path(args.rlvr_pool).read_text().split("\n") if l.strip()]

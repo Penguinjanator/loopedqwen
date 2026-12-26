@@ -57,6 +57,8 @@ from train_loop import (
     lr_at,
     pass_weights,
     sample_depth,
+    saved_run_state,
+    training_args,
 )
 
 
@@ -324,6 +326,8 @@ def main():
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    training = training_args(args)
+    saved_run = saved_run_state(out, args, training)
     rng = random.Random(args.seed)
     mx.random.seed(args.seed)
     if args.delta_chunk_size > 0:
@@ -479,7 +483,7 @@ def main():
     efforts = ("low", "high", "xhigh")
     log_path = out / "train.jsonl"
     val_log_path = out / "val.jsonl"
-    best_val_nll = float("inf")
+    best_val_nll = saved_run["best_val"] if saved_run is not None else float("inf")
     val_batches: List[Tuple[mx.array, int]] = []
     if args.val_every > 0 and args.val_n > 0:
         val_rng = random.Random(args.seed + 9091)
@@ -563,10 +567,9 @@ def main():
     resume_meta_path = out / "_resume_meta.pkl"
     start_step = 0
 
-    if args.auto_resume and resume_st_path.exists() and resume_meta_path.exists():
-        meta_blob = pickle.loads(resume_meta_path.read_bytes())
-        start_step = int(meta_blob["next_step"])
-        rng.setstate(meta_blob["rng_state"])
+    if saved_run is not None:
+        start_step = int(saved_run["next_step"])
+        rng.setstate(saved_run["rng_state"])
         saved_arrays = dict(mx.load(str(resume_st_path)))
         model.load_weights([(k[6:], v) for k, v in saved_arrays.items() if k.startswith("model.")], strict=False)
         for gname, keys, opt, _ in opt_groups:
@@ -577,6 +580,7 @@ def main():
             if sub:
                 restore_flat_adamw_state(opt, sub)
         mx.eval(model.trainable_parameters(), *[opt.state for _, keys, opt, _ in opt_groups if keys])
+        print(f"[auto-resume] Restored exact trainer + AdamW state at step {start_step}/{args.steps}", flush=True)
 
     if start_step == 0 and val_batches:
         _run_val(0)
@@ -916,16 +920,18 @@ def main():
                 tmp_st = out / "_resume_state.tmp.safetensors"
                 tmp_meta = out / "_resume_meta.tmp.pkl"
                 mx.save_safetensors(str(tmp_st), bundle)
-                tmp_meta.write_bytes(pickle.dumps({"next_step": step + 1, "rng_state": rng.getstate()}))
+                tmp_meta.write_bytes(
+                    pickle.dumps({"next_step": step + 1, "rng_state": rng.getstate(), "training_args": training,
+                                  "best_val": best_val_nll})
+                )
                 os.replace(tmp_st, resume_st_path)
                 os.replace(tmp_meta, resume_meta_path)
             if args.dry_run and step >= 1:
                 break
 
-    if resume_st_path.exists():
-        resume_st_path.unlink()
-    if resume_meta_path.exists():
-        resume_meta_path.unlink()
+    if not args.dry_run:
+        resume_st_path.unlink(missing_ok=True)
+        resume_meta_path.unlink(missing_ok=True)
     print("done")
 
 

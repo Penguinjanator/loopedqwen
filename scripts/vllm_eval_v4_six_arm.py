@@ -37,6 +37,7 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -51,6 +52,16 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "vllm_looped_qwen38"))
 
+from code_sandbox import require_sandbox
+from scripts.run_identity import (
+    GRADING,
+    TRUST_UNRECORDED_HELP,
+    UNRECORDED,
+    checkpoint_id,
+    content_id,
+    reusable_or_set_aside,
+    summary_differences,
+)
 from scripts.eval_public_coding import (
     build_aime_prompt,
     build_he_prompt,
@@ -127,7 +138,7 @@ def build_stateful_agent_bench(n: int = 80, seed: int = 2026) -> List[dict]:
         pre_locked = set(rng.sample(svcs, rng.randint(1, 2)))
         dirty_cfg = set(rng.sample(svcs, rng.randint(1, 2)))
         needs_mig = set(rng.sample(svcs, rng.randint(2, min(3, k))))
-        stale_tx = set(rng.sample(list(needs_mig), 1))
+        stale_tx = set(rng.sample(sorted(needs_mig), 1))
         max_concurrent_locks = 1 if (idx % 2 == 0) else 2
 
         env_spec = {
@@ -552,10 +563,7 @@ def grade_v4(sname: str, item: dict, full_txt: str, thinking: bool) -> bool:
     if sname in ("livecodebench_v6", "lcb_dsv41_all33"):
         return grade_livecodebench(item, extract_code(full_txt, thinking=thinking))
     if sname in ("aime_2024", "aime_2025"):
-        if thinking and "</think>" not in full_txt:
-            return False
-        body = full_txt.rpartition("</think>")[2] if "</think>" in full_txt else full_txt
-        return grade_aime(item, body)
+        return grade_aime(item, full_txt, thinking)
     if sname == "bfcl_tool_calling":
         return grade_bfcl_item(item, full_txt, thinking=thinking)
     if sname == "agentic_state_planner":
@@ -566,6 +574,49 @@ def grade_v4(sname: str, item: dict, full_txt: str, thinking: bool) -> bool:
 # ==============================================================================
 # 2. Per-Worker Hot-Swap Execution (`T=1 control`, `T=2`, `T=3`)
 # ==============================================================================
+
+def suite_identity(
+    args: argparse.Namespace, sname: str, scfg: Dict[str, Any], tag: str, ckpt: str, omega: float
+) -> Dict[str, Any]:
+    """Everything that decides what one suite of one arm measures."""
+    thinking = bool(scfg["thinking"])
+    eff_omega = float(omega) if thinking and not args.control_t1 else 0.0
+    return {
+        "model": args.model,
+        "checkpoint": checkpoint_id(ckpt),
+        "T": 1 if args.control_t1 else int(args.num_passes),
+        "control_t1": bool(args.control_t1),
+        "omega": eff_omega,
+        "cd_ref": args.cd_ref if eff_omega else None,
+        "effort": (("low" if tag == "stock_low_t1" else scfg.get("effort")) or "off") if thinking else "off",
+        "sampling": [float(scfg["temp"]), float(scfg["top_p"]), int(scfg["top_k"]), int(scfg["max_tokens"])],
+        "think_cap": int(args.think_cap),
+        "think_budget": int(args.think_budget or 0) if thinking else 0,
+        "k_reps": rollouts_per_item(args, sname, scfg),
+        "items": content_id([build_prompt_v4(sname, it) for it in scfg["items"]]),
+        "grading": GRADING,
+    }
+
+
+def rollouts_per_item(args: argparse.Namespace, sname: str, scfg: Dict[str, Any]) -> int:
+    stochastic = float(scfg["temp"]) > 0.0 and sname in ("aime_2024", "aime_2025", "livecodebench_v6")
+    return max(1, int(args.stochastic_n)) if stochastic else 1
+
+
+def copy_matching_results(src: Path, out_dir: Path, wanted: Dict[str, Dict[str, Any]], *, trust_unrecorded: bool) -> None:
+    """Take over synced results (summary and rows) that are missing here and belong to this run."""
+    for name, identity in wanted.items():
+        summary = src / f"{name}.summary.json"
+        if not summary.exists() or (out_dir / summary.name).exists():
+            continue
+        why = summary_differences(summary, identity)
+        if why and not (why == [UNRECORDED] and trust_unrecorded):
+            print(f"[not reused] synced {name}: {'; '.join(why)}", flush=True)
+            continue
+        for path in (src / f"{name}.jsonl", summary):
+            if path.exists():
+                shutil.copy2(path, out_dir / path.name)
+
 
 def run_worker(args: argparse.Namespace) -> None:
     import torch
@@ -598,7 +649,7 @@ def run_worker(args: argparse.Namespace) -> None:
         if canon:
             assert grade_humaneval_plus(he0, canon), (
                 "[PREFLIGHT ABORT] grade_humaneval_plus failed on HumanEval/0 canonical_solution! "
-                "Check numpy installation and RLIMIT_AS in eval_public_coding.py."
+                "Check numpy installation and the memory limits in code_sandbox.py."
             )
             print("[preflight] HumanEval+ canonical_solution self-test PASS!", flush=True)
 
@@ -613,8 +664,16 @@ def run_worker(args: argparse.Namespace) -> None:
     if not arms:
         return
 
-    # Check if all arms are already complete
-    if all(all((out_dir / f"{sn}_{tag}.summary.json").exists() for sn in suites) for tag, _, _ in arms):
+    # Results are reused only when they come from the same checkpoint, settings and items
+    wanted = {
+        tag: {f"{sn}_{tag}": suite_identity(args, sn, scfg, tag, ckpt, omega) for sn, scfg in suites.items()}
+        for tag, ckpt, omega in arms
+    }
+    scored = {
+        name for names in wanted.values() for name, identity in names.items()
+        if reusable_or_set_aside(out_dir, name, identity, trust_unrecorded=args.trust_unrecorded)
+    }
+    if all(set(names) <= scored for names in wanted.values()):
         print(f"[worker T={args.num_passes}] All arms {[a[0] for a in arms]} already complete!", flush=True)
         return
 
@@ -710,7 +769,6 @@ def run_worker(args: argparse.Namespace) -> None:
     for tag, ckpt, omega in arms:
         if hf_sync_repo:
             try:
-                import shutil
                 from huggingface_hub import snapshot_download
 
                 dl_root = Path(
@@ -723,11 +781,7 @@ def run_worker(args: argparse.Namespace) -> None:
                     )
                 )
                 src_e = dl_root / hf_sync_prefix / "runs" / "eval_6arm"
-                if src_e.exists():
-                    for fp in src_e.glob(f"*_{tag}.*"):
-                        dst_fp = out_dir / fp.name
-                        if not dst_fp.exists():
-                            shutil.copy2(fp, dst_fp)
+                copy_matching_results(src_e, out_dir, wanted[tag], trust_unrecorded=args.trust_unrecorded)
             except Exception as exc:
                 print(f"[hf-presync warn] {tag}: {exc}", flush=True)
 
@@ -754,8 +808,7 @@ def run_worker(args: argparse.Namespace) -> None:
                 llm.collective_rpc("set_loop_cd_thinking", args=(thinking,))
 
             items = scfg["items"]
-            is_stochastic = float(scfg["temp"]) > 0.0 and sname in ("aime_2024", "aime_2025", "livecodebench_v6")
-            k_reps = max(1, int(getattr(args, "stochastic_n", 1))) if is_stochastic else 1
+            k_reps = rollouts_per_item(args, sname, scfg)
             arm_effort = ("low" if tag == "stock_low_t1" else scfg.get("effort")) if thinking else None
             prompts: List[Any] = []
             sps: List[SamplingParams] = []
@@ -953,6 +1006,7 @@ def run_worker(args: argparse.Namespace) -> None:
                 "wall_sec": round(wall_s, 2),
                 "tok_per_sec": round(tot_gen_toks / max(wall_s, 1e-6), 1),
                 "trunc_pct": round(100.0 * n_len_trunc / float(total_rollouts), 2),
+                "identity": wanted[tag][f"{sname}_{tag}"],
             }
             if sname in ("livecodebench_v6", "lcb_dsv41_all33"):
                 by_q = {r["question_id"]: r for r in rows_out}
@@ -1020,10 +1074,52 @@ def _two_sided_binom_p(w: int, l: int) -> float:
     return min(1.0, 2.0 * tail)
 
 
-def aggregate_scorecard(out_dir: Path, arm_order: Sequence[str], model_name: str = "") -> dict:
+def copy_missing_results(src: Path, out_dir: Path) -> None:
+    """Results of the other pods: a summary comes with its rows, which the paired comparison needs."""
+    for summary in sorted(src.glob("*.summary.json")):
+        rows = summary.name.removesuffix(".summary.json") + ".jsonl"
+        if not (out_dir / summary.name).exists():
+            shutil.copy2(summary, out_dir / summary.name)
+            if (src / rows).exists():
+                shutil.copy2(src / rows, out_dir / rows)
+        elif not (out_dir / rows).exists() and (src / rows).exists():
+            if summary.read_bytes() == (out_dir / summary.name).read_bytes():
+                shutil.copy2(src / rows, out_dir / rows)
+
+
+def pairing_problem(base: Dict[str, Any], arm: Dict[str, Any]) -> str:
+    """Why two results of one suite cannot be compared item by item; empty when they can."""
+    a, b = base.get("identity"), arm.get("identity")
+    if a and b:
+        keys = ("model", "sampling", "think_cap", "think_budget", "k_reps", "items", "grading")
+        differing = [k for k in keys if a.get(k) != b.get(k)]
+        return f"different {', '.join(differing)}" if differing else ""
+    if a or b:
+        return "settings recorded for only one of them"
+    if base["suite"] == "agentic_state_planner":
+        return "items not recorded, and older runs had different ones in every worker"
+    return ""
+
+
+def aggregate_scorecard(
+    out_dir: Path,
+    arm_order: Sequence[str],
+    model_name: str = "",
+    checkpoints: Optional[Dict[str, Optional[str]]] = None,
+) -> dict:
+    """``checkpoints``: what each arm stands for in this run. Results of another checkpoint are left out."""
     sums: Dict[str, Dict[str, dict]] = {}
+    left_out: List[str] = []
+    unrecorded: List[str] = []
     for sp in sorted(out_dir.glob("*.summary.json")):
         d = json.loads(sp.read_text())
+        name = f"`{d['suite']}` of `{d['arm']}`"
+        identity = d.get("identity")
+        if not identity:
+            unrecorded.append(name)
+        elif d["arm"] in (checkpoints or {}) and identity["checkpoint"] != checkpoints[d["arm"]]:
+            left_out.append(name)
+            continue
         sums.setdefault(d["arm"], {})[d["suite"]] = d
 
     m_low = model_name.lower()
@@ -1074,12 +1170,19 @@ def aggregate_scorecard(out_dir: Path, arm_order: Sequence[str], model_name: str
             if arm == "stock_t1" or arm not in sums:
                 continue
             arm_pairs: Dict[str, Any] = {}
+            not_compared: Dict[str, str] = {}
             tot_w = tot_l = tot_shorter = tot_longer = 0
             parts = []
             for s in present_suites:
                 f_base = out_dir / f"{s}_stock_t1.jsonl"
                 f_arm = out_dir / f"{s}_{arm}.jsonl"
-                if not (f_base.exists() and f_arm.exists()):
+                if s not in sums["stock_t1"] or s not in sums[arm]:
+                    continue
+                problem = pairing_problem(sums["stock_t1"][s], sums[arm][s])
+                if not problem and not (f_base.exists() and f_arm.exists()):
+                    problem = f"no rows for `{arm if f_base.exists() else 'stock_t1'}`"
+                if problem:
+                    not_compared[s] = problem
                     continue
                 rb = {r["i"]: r for r in (json.loads(l) for l in f_base.read_text().splitlines() if l.strip())}
                 ra = {r["i"]: r for r in (json.loads(l) for l in f_arm.read_text().splitlines() if l.strip())}
@@ -1117,11 +1220,23 @@ def aggregate_scorecard(out_dir: Path, arm_order: Sequence[str], model_name: str
                 "total_longer": tot_longer,
                 "total_p_think": round(p_tot_th, 4),
                 "suites": arm_pairs,
+                "not_compared": not_compared,
             }
+            missing = "; ".join(f"`{s}` ({why})" for s, why in not_compared.items())
+            if not arm_pairs:
+                md_lines.append(f"- **`{arm}` vs `stock_t1`**: not compared: {missing or 'no suite in common'}")
+                continue
+            if missing:
+                parts.append(f"**INCOMPLETE, not compared:** {missing}")
             md_lines.append(
                 f"- **`{arm}` vs `stock_t1`**: pooled W/L=`+{tot_w}/-{tot_l}` (`p={p_tot_acc:.3f}`), "
                 f"think shorter/longer=`{tot_shorter}/{tot_longer}` (`p={p_tot_th:.3g}`) — " + "; ".join(parts)
             )
+
+    if left_out:
+        md_lines.extend(["", "Left out, measured on another checkpoint: " + ", ".join(left_out)])
+    if unrecorded:
+        md_lines.extend(["", "Checkpoint and settings not recorded: " + ", ".join(unrecorded)])
 
     report = {"arms": table_rows, "paired_vs_stock_t1": paired_vs_stock, "markdown": "\n".join(md_lines)}
     (out_dir / "scorecard_v4.json").write_text(json.dumps(report, indent=2))
@@ -1154,6 +1269,11 @@ def main() -> None:
         help="Also run exact DeepSeek-V4.1 LCBv6 all33 protocol (temp=0, effort=high, max_tokens=32768) with smoke4/lcb20/R13 breakdown",
     )
     ap.add_argument("--only-suites", default="")
+    ap.add_argument(
+        "--trust-unrecorded",
+        action="store_true",
+        help=TRUST_UNRECORDED_HELP,
+    )
     ap.add_argument("--only-arms", default="", help="Optional comma-separated subset of arm tags to run in this shard")
     ap.add_argument("--worker-order", default="w1,w2,w3", help="Execution order of worker groups (w1,w2,w3)")
     ap.add_argument("--num-passes", type=int, default=1)
@@ -1162,6 +1282,7 @@ def main() -> None:
     ap.add_argument("--stochastic-n", type=int, default=1, help="Number of independent seeded rollouts (avg@K) on stochastic suites (aime_2024, aime_2025, livecodebench_v6)")
     ap.add_argument("--arms", default="")
     args = ap.parse_args()
+    require_sandbox()  # before the GPU is used
 
     if args.worker:
         run_worker(args)
@@ -1222,6 +1343,9 @@ def main() -> None:
     if v41_sft_spec:
         t3_arms.append(f"v41_sft_t3_cd015|{v41_sft_spec}|0.15")
 
+    arm_checkpoints = {
+        tag: checkpoint_id(ckpt) for tag, ckpt, _ in (s.split("|") for s in t1_arms + t2_arms + t3_arms)
+    }
     if args.only_arms.strip():
         keep_arms = {x.strip() for x in args.only_arms.split(",") if x.strip()}
         t1_arms = [s for s in t1_arms if s.split("|", 1)[0] in keep_arms]
@@ -1260,6 +1384,8 @@ def main() -> None:
             cmd.append("--include-dsv41-all33")
         if int(args.think_budget) > 0:
             cmd.extend(["--think-budget", str(args.think_budget)])
+        if args.trust_unrecorded:
+            cmd.append("--trust-unrecorded")
         if int(args.stochastic_n) > 1:
             cmd.extend(["--stochastic-n", str(args.stochastic_n)])
         cmd.extend(extra_flags)
@@ -1271,20 +1397,18 @@ def main() -> None:
     hf_sync_prefix = os.environ.get("VLLM_EVAL_HF_SYNC_PREFIX", "v4_open_channel").strip()
     if hf_sync_repo:
         try:
-            import shutil
             from huggingface_hub import snapshot_download
 
             dl_root = Path(
                 snapshot_download(
                     repo_id=hf_sync_repo,
-                    allow_patterns=[f"{hf_sync_prefix}/runs/eval_6arm/*.summary.json"],
+                    allow_patterns=[
+                        f"{hf_sync_prefix}/runs/eval_6arm/*.summary.json",
+                        f"{hf_sync_prefix}/runs/eval_6arm/*.jsonl",
+                    ],
                 )
             )
-            src_e = dl_root / hf_sync_prefix / "runs" / "eval_6arm"
-            if src_e.exists():
-                for fp in src_e.glob("*.summary.json"):
-                    if not (out_dir / fp.name).exists():
-                        shutil.copy2(fp, out_dir / fp.name)
+            copy_missing_results(dl_root / hf_sync_prefix / "runs" / "eval_6arm", out_dir)
         except Exception as exc:
             print(f"[aggregate hf-presync warn] {exc}", flush=True)
 
@@ -1311,7 +1435,7 @@ def main() -> None:
         "v41_t3",
         "v41_t3_cd015",
     ]
-    aggregate_scorecard(out_dir, ordered, model_name=args.model)
+    aggregate_scorecard(out_dir, ordered, model_name=args.model, checkpoints=arm_checkpoints)
 
 
 if __name__ == "__main__":

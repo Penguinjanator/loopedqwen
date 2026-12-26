@@ -11,12 +11,11 @@ from __future__ import annotations
 
 import argparse
 import base64
+import io
 import json
 import pickle
 import re
-import subprocess
 import sys
-import tempfile
 import time
 import zlib
 from pathlib import Path
@@ -26,6 +25,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import pyarrow.parquet as pq
+
+from code_sandbox import require_sandbox, run_python, run_tests
+from scripts.run_identity import GRADING, TRUST_UNRECORDED_HELP, checkpoint_id, content_id, is_of_run
 
 CODE_BLOCK_RE = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL)
 
@@ -39,53 +41,22 @@ LCB_IMPORTS = (
 )
 
 
-def extract_code(text: str, thinking: bool) -> Optional[str]:
+def answer_text(text: str, thinking: bool) -> Optional[str]:
+    """What follows the reasoning, or None when the reasoning never ended: then there is no answer."""
     if "</think>" in text:
-        _, _, body = text.rpartition("</think>")
-    elif thinking or "<think>" in text:
+        return text.rpartition("</think>")[2]
+    return None if thinking or "<think>" in text else text
+
+
+def extract_code(text: str, thinking: bool) -> Optional[str]:
+    body = answer_text(text, thinking)
+    if body is None:
         return None
-    else:
-        body = text
     blocks = CODE_BLOCK_RE.findall(body)
     if blocks:
         return blocks[-1].strip()
     stripped = body.strip()
     return stripped if ("def " in stripped or "class Solution" in stripped or "import " in stripped or "input(" in stripped) else None
-
-
-def _child_python_env() -> dict:
-    import os
-
-    env = dict(os.environ)
-    env.update(
-        {
-            "OPENBLAS_NUM_THREADS": "1",
-            "OMP_NUM_THREADS": "1",
-            "MKL_NUM_THREADS": "1",
-            "VECLIB_MAXIMUM_THREADS": "1",
-            "NUMEXPR_NUM_THREADS": "1",
-        }
-    )
-    return env
-
-
-def _limit_child_memory() -> None:
-    """Cap untrusted benchmark child Python processes on Linux without breaking `import numpy` on 128-vCPU hosts.
-
-    OpenBLAS / glibc arenas reserve several GiB of virtual address space (`RLIMIT_AS`) even at 1 thread,
-    so `RLIMIT_AS` is set to 8 GiB while `RLIMIT_DATA` caps heap growth at 3 GiB (`[0] * 10**10` raises
-    instant `MemoryError` instead of triggering the container cgroup OOM-killer against vLLM).
-    """
-    if sys.platform.startswith("linux"):
-        try:
-            import resource
-
-            data_cap = 3 * (1024**3)
-            as_cap = 8 * (1024**3)
-            resource.setrlimit(resource.RLIMIT_DATA, (data_cap, data_cap))
-            resource.setrlimit(resource.RLIMIT_AS, (as_cap, as_cap))
-        except Exception:
-            pass
 
 
 def grade_humaneval_plus(item: dict, code: Optional[str], timeout_s: float = 8.0) -> bool:
@@ -106,19 +77,14 @@ def grade_humaneval_plus(item: dict, code: Optional[str], timeout_s: float = 8.0
         )
     else:
         full_src = item["prompt"] + code + "\n\n" + item["test"] + f"\ncheck({ep})\n"
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", full_src],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            start_new_session=True,
-            env=_child_python_env(),
-            preexec_fn=_limit_child_memory if sys.platform.startswith("linux") else None,
-        )
-        return proc.returncode == 0
-    except Exception:
-        return False
+    return run_tests(full_src, timeout_s=timeout_s).ok
+
+
+class _PlainUnpickler(pickle.Unpickler):
+    """Builds text, numbers and lists only: a pickle from a dataset could otherwise run any code."""
+
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError(f"unexpected {module}.{name} in benchmark data")
 
 
 def decode_lcb_tests(item: dict) -> list[dict]:
@@ -129,7 +95,7 @@ def decode_lcb_tests(item: dict) -> list[dict]:
     try:
         priv = json.loads(priv_raw)
     except Exception:
-        priv = json.loads(pickle.loads(zlib.decompress(base64.b64decode(priv_raw.encode("utf-8")))))
+        priv = json.loads(_PlainUnpickler(io.BytesIO(zlib.decompress(base64.b64decode(priv_raw)))).load())
     tests.extend(priv)
     return tests
 
@@ -167,54 +133,19 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
             + "    if isinstance(_got, tuple): _got = list(_got)\n"
             + "    assert _got == _exp, f'{_got!r} != {_exp!r}'\n"
         )
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-c", runner],
-                input=json.dumps(tests),
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                start_new_session=True,
-                env=_child_python_env(),
-                preexec_fn=_limit_child_memory if sys.platform.startswith("linux") else None,
-            )
-            return proc.returncode == 0
-        except Exception:
-            return False
+        return run_tests(runner, stdin=json.dumps(tests), timeout_s=timeout_s).ok
 
-    # stdin/stdout test execution (write once to temp file, verify all public+private cases)
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
-        tf.write(LCB_IMPORTS + code + "\n")
-        script_path = tf.name
-    try:
-        per_case_to = min(3.0, timeout_s)
-        deadline = time.perf_counter() + timeout_s
-        for tc in tests:
-            rem = deadline - time.perf_counter()
-            if rem <= 0.1:
-                return False
-            proc = subprocess.run(
-                [sys.executable, script_path],
-                input=tc["input"],
-                capture_output=True,
-                text=True,
-                timeout=min(per_case_to, rem),
-                start_new_session=True,
-                env=_child_python_env(),
-                preexec_fn=_limit_child_memory if sys.platform.startswith("linux") else None,
-            )
-            if proc.returncode != 0:
-                return False
-            if _norm_stdout(proc.stdout) != _norm_stdout(tc["output"]):
-                return False
-        return True
-    except Exception:
-        return False
-    finally:
-        try:
-            Path(script_path).unlink(missing_ok=True)
-        except Exception:
-            pass
+    # stdin/stdout test execution (all public+private cases)
+    source = LCB_IMPORTS + code + "\n"
+    left = timeout_s
+    for tc in tests:
+        if left <= 0.1:
+            return False
+        res = run_python(source, stdin=tc["input"], timeout_s=min(3.0, left))
+        left -= res.seconds
+        if not res.ok or _norm_stdout(res.stdout) != _norm_stdout(tc["output"]):
+            return False
+    return True
 
 
 def build_aime_prompt(item: dict) -> str:
@@ -228,10 +159,12 @@ def build_aime_prompt(item: dict) -> str:
 BOXED_RE = re.compile(r"\\boxed\{([^{}]+)\}")
 
 
-def grade_aime(item: dict, raw_text: Optional[str]) -> bool:
+def grade_aime(item: dict, raw_text: Optional[str], thinking: bool) -> bool:
     if not raw_text:
         return False
-    text = raw_text.rpartition("</think>")[2] if "</think>" in raw_text else raw_text
+    text = answer_text(raw_text, thinking)
+    if text is None:
+        return False
     gold = str(item["answer"]).strip().lstrip("0") or "0"
     boxed = BOXED_RE.findall(text)
     cand = None
@@ -347,7 +280,9 @@ def main():
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--block-size", type=int, default=16)
     ap.add_argument("--out", default="runs/v2_coder/eval_public")
+    ap.add_argument("--trust-unrecorded", action="store_true", help=TRUST_UNRECORDED_HELP)
     args = ap.parse_args()
+    require_sandbox()
 
     import mlx.core as mx
     from mlx_lm import load
@@ -400,17 +335,26 @@ def main():
             raise ValueError(f"Unknown benchmark: {bname}")
 
         out_file = out_root / f"{bname}.jsonl"
+        run = content_id({
+            "model": args.model, "checkpoint": checkpoint_id(args.checkpoint), "thinking": bool(args.thinking),
+            "effort": args.effort, "max_tokens": max_toks, "think_cap": think_cap, "grading": GRADING,
+        })
         done: dict[tuple[int, int], dict] = {}
+        others: list[dict] = []
         if out_file.exists():
             for ln in out_file.read_text().splitlines():
                 if not ln.strip():
                     continue
                 r = json.loads(ln)
-                if not r.get("summary") and "T" in r and "i" in r:
+                if not is_of_run(r, run, trust_unrecorded=args.trust_unrecorded):
+                    others.append(r)
+                elif not r.get("summary") and "T" in r and "i" in r:
                     done[(int(r["T"]), int(r["i"]))] = r
+            if others:
+                print(f"[resume] {len(others)} lines in {out_file} are from other settings: kept, not counted", flush=True)
             with out_file.open("w") as fh:
-                for k in sorted(done):
-                    fh.write(json.dumps(done[k]) + "\n")
+                for r in others + [done[k] for k in sorted(done)]:
+                    fh.write(json.dumps(r) + "\n")
 
         think_end = (
             tok.encode("</think>\n\n", add_special_tokens=False)
@@ -451,7 +395,7 @@ def main():
                         out_ids, finish, el = res[i]
                         text = tok.decode(out_ids)
                         if use_raw_text:
-                            passed = grade_fn(items[i], text)
+                            passed = grade_fn(items[i], text, bool(args.thinking))
                         else:
                             code = extract_code(text, bool(args.thinking))
                             passed = grade_fn(items[i], code)
@@ -466,6 +410,7 @@ def main():
                             "tokens": len(out_ids),
                             "seconds": el,
                             "tok_per_s": agg_tps,
+                            "run": run,
                         }
                         done[(T, i)] = row
                         fh.write(json.dumps(row) + "\n")
@@ -508,6 +453,7 @@ def main():
                     "mean_tokens": sum(r["tokens"] for r in rows_T) / n_total,
                     "thinking": bool(args.thinking),
                     "effort": args.effort if args.thinking else None,
+                    "run": run,
                 }
                 fh.write(json.dumps(summary) + "\n")
                 print(f"[{bname} FINAL T={T}] {json.dumps(summary)}", flush=True)

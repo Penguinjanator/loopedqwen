@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -657,6 +658,49 @@ def eval_state_gain_suite(
     return res
 
 
+# Arguments that do not change what is trained: a run may be continued with other values
+_NOT_TRAINING_ARGS = {
+    "out", "auto_resume", "dry_run", "post_ckpt_cmd", "memory_limit_gb", "delta_chunk_size", "ckpt_every",
+}
+
+
+def training_args(args: argparse.Namespace) -> Dict[str, object]:
+    """What a saved trainer state belongs to. The warm-start adapter and the data count by content."""
+    kept = {k: v for k, v in vars(args).items() if k not in _NOT_TRAINING_ARGS}
+    for name in ("resume", "code_data"):
+        path = Path(kept.get(name) or "")
+        if path.is_file():
+            kept[name] = f"{path.name} (sha256 {hashlib.sha256(path.read_bytes()).hexdigest()[:16]})"
+    return kept
+
+
+def saved_run_state(out: Path, args: argparse.Namespace, training: Dict[str, object]) -> Optional[Dict[str, object]]:
+    """The metadata of the state an interrupted run left in ``out``, or None if there is none to continue.
+
+    Stops when that run had other training arguments: its weights, optimizer state and step number
+    would silently replace what this command asks for.
+    """
+    state, meta_path = out / "_resume_state.safetensors", out / "_resume_meta.pkl"
+    if not args.auto_resume or args.dry_run or not state.exists() or not meta_path.exists():
+        return None
+    meta = pickle.loads(meta_path.read_bytes())
+    saved = meta.get("training_args")
+    if saved is None:
+        why = ["its arguments were not recorded"]
+    else:
+        why = [
+            f"--{k.replace('_', '-')} was {saved.get(k)!r}, now {training.get(k)!r}"
+            for k in sorted({*saved, *training})
+            if saved.get(k) != training.get(k)
+        ]
+    if why:
+        raise SystemExit(
+            f"{out} holds the state of another, interrupted run (step {meta['next_step']}): {'; '.join(why)}. "
+            f"Choose another --out, or delete {state.name} and {meta_path.name} there to start anew."
+        )
+    return meta
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", default="models/Qwen3.8-27B-8bit")
@@ -721,6 +765,8 @@ def main():
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    training = training_args(args)
+    saved_run = saved_run_state(out, args, training)
     rng = random.Random(args.seed)
     mx.random.seed(args.seed)
 
@@ -898,10 +944,9 @@ def main():
     resume_meta_path = out / "_resume_meta.pkl"
     start_step = 0
 
-    if args.auto_resume and resume_st_path.exists() and resume_meta_path.exists():
-        meta_blob = pickle.loads(resume_meta_path.read_bytes())
-        start_step = int(meta_blob["next_step"])
-        rng.setstate(meta_blob["rng_state"])
+    if saved_run is not None:
+        start_step = int(saved_run["next_step"])
+        rng.setstate(saved_run["rng_state"])
         saved_arrays = dict(mx.load(str(resume_st_path)))
         model_upd = [(k[6:], v) for k, v in saved_arrays.items() if k.startswith("model.")]
         model.load_weights(model_upd, strict=False)
@@ -922,7 +967,7 @@ def main():
         print(f"[auto-resume] Restored exact trainer + AdamW state at step {start_step}/{args.steps}", flush=True)
 
     val_log_path = out / "val.jsonl"
-    best_val_score = float("inf")
+    best_val_score = saved_run["best_val"] if saved_run is not None else float("inf")
     if args.val_every > 0 and val_batches and start_step == 0:
         v0 = eval_state_gain_suite(model, val_batches, train_control_t1=args.train_control_t1)
         v0["step"] = 0
@@ -1325,17 +1370,17 @@ def main():
                 tmp_meta = out / "_resume_meta.tmp.pkl"
                 mx.save_safetensors(str(tmp_st), bundle)
                 tmp_meta.write_bytes(
-                    pickle.dumps({"next_step": step + 1, "rng_state": rng.getstate()})
+                    pickle.dumps({"next_step": step + 1, "rng_state": rng.getstate(), "training_args": training,
+                                  "best_val": best_val_score})
                 )
                 os.replace(tmp_st, resume_st_path)
                 os.replace(tmp_meta, resume_meta_path)
             if args.dry_run and step >= 1:
                 break
 
-    if resume_st_path.exists():
-        resume_st_path.unlink()
-    if resume_meta_path.exists():
-        resume_meta_path.unlink()
+    if not args.dry_run:
+        resume_st_path.unlink(missing_ok=True)
+        resume_meta_path.unlink(missing_ok=True)
     print("done")
 
 

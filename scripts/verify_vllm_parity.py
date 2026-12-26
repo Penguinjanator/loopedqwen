@@ -35,9 +35,11 @@ def run_one_depth(model: str, ckpt: str, T: int, max_tokens: int, bench_batch: i
     code = f"""
 import json, time
 from vllm import LLM, SamplingParams, ModelRegistry
+from vllm.plugins import load_general_plugins
 
+load_general_plugins()
 archs = ModelRegistry.get_supported_archs()
-assert "LoopedQwen3_5ForCausalLM" in archs, f"Plugin not registered! archs={{archs[:10]}}"
+assert "LoopedQwen3_5ForCausalLM" in archs, f"Plugin not registered! archs={{sorted(archs)[:10]}}"
 print(f"[vllm] Plugin verified! Launching T={T} ...", flush=True)
 
 t_load = time.perf_counter()

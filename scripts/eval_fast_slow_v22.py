@@ -365,6 +365,32 @@ def _effective_fast_layers(fast_sidecar: str) -> float:
     return round(40.0 - 0.46 * k, 2)
 
 
+def arm_identity(args: argparse.Namespace, sname: str, scfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Everything that decides what one suite of this arm measures."""
+    from scripts.run_identity import GRADING, checkpoint_id, content_id
+    from scripts.vllm_eval_v4_six_arm import build_prompt_v4, rollouts_per_item
+
+    thinking = bool(scfg["thinking"])
+    cascade = bool(args.cascade)
+    fast = cascade or args.fast_gear == "fast"
+    return {
+        "model": args.model,
+        "checkpoint": checkpoint_id(args.v22_ckpt) if cascade or args.num_passes > 1 else None,
+        "fast_sidecar": checkpoint_id(args.fast_sidecar) if fast else None,
+        "fast_gear": args.fast_gear or "none",
+        "T": int(args.num_passes),
+        "cascade": [int(args.slow_think_window), int(args.probe_tokens), float(args.probe_entropy_thresh)]
+        if cascade else None,
+        "effort": (("low" if args.effort_override == "low" else scfg.get("effort")) or "off") if thinking else "off",
+        "sampling": [float(scfg["temp"]), float(scfg["top_p"]), int(scfg["top_k"]), int(scfg["max_tokens"])],
+        "think_cap": int(args.think_cap),
+        "think_budget": int(args.think_budget) if thinking else 0,
+        "k_reps": rollouts_per_item(args, sname, scfg),
+        "items": content_id([build_prompt_v4(sname, it) for it in scfg["items"]]),
+        "grading": GRADING,
+    }
+
+
 def evaluate_arm(args: argparse.Namespace) -> None:
     from qwen4_chat_utils import (
         decode_tokens_keep_think,
@@ -381,7 +407,9 @@ def evaluate_arm(args: argparse.Namespace) -> None:
         grade_humaneval_plus,
         grade_v4,
         load_all_v4_suites,
+        rollouts_per_item,
     )
+    from scripts.run_identity import reusable_or_set_aside
 
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -412,10 +440,17 @@ def evaluate_arm(args: argparse.Namespace) -> None:
     tag = args.arm_tag
     fast_l_eff = _effective_fast_layers(args.fast_sidecar) if args.fast_gear == "fast" else 40.0
 
+    # Results are reused only when they come from the same checkpoint, settings and items
+    wanted = {sn: arm_identity(args, sn, scfg) for sn, scfg in suites.items()}
+    scored = {
+        sn for sn, identity in wanted.items()
+        if reusable_or_set_aside(out_dir, f"{sn}_{tag}", identity, trust_unrecorded=args.trust_unrecorded)
+    }
+
     # If `single_gear`, keep ONE persistent vLLM engine hot across all 8 suites for max speed!
     persistent_llm = None
     if not args.cascade:
-        if all((out_dir / f"{sn}_{tag}.summary.json").exists() for sn in suites):
+        if set(suites) == scored:
             print(f"[skip-arm] All suites for {tag} already complete!", flush=True)
             return
         persistent_llm = _init_vllm_engine(
@@ -438,8 +473,7 @@ def evaluate_arm(args: argparse.Namespace) -> None:
 
         thinking = bool(scfg["thinking"])
         items = scfg["items"]
-        is_stochastic = float(scfg["temp"]) > 0.0 and sname in ("aime_2024", "aime_2025", "livecodebench_v6")
-        k_reps = max(1, int(args.stochastic_n)) if is_stochastic else 1
+        k_reps = rollouts_per_item(args, sname, scfg)
         arm_effort = ("low" if args.effort_override == "low" else scfg.get("effort")) if thinking else None
 
         prompt_ids_list: List[List[int]] = []
@@ -831,6 +865,7 @@ def evaluate_arm(args: argparse.Namespace) -> None:
             "wall_sec": round(wall_s, 2),
             "tok_per_sec": round(tot_gen_toks / max(wall_s, 1e-6), 1),
             "trunc_pct": round(100.0 * n_len_trunc / float(total_rollouts), 2),
+            "identity": wanted[sname],
         }
         if sname in ("livecodebench_v6", "lcb_dsv41_all33"):
             by_q = {r["question_id"]: r for r in rows_out}
@@ -862,6 +897,8 @@ def evaluate_arm(args: argparse.Namespace) -> None:
 
 
 def build_scorecard(eval_dir: Path, out_md: Path) -> Dict[str, Any]:
+    from scripts.vllm_eval_v4_six_arm import pairing_problem
+
     summaries: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for fp in sorted(eval_dir.glob("*.summary.json")):
         d = json.load(fp.open(encoding="utf-8"))
@@ -881,10 +918,25 @@ def build_scorecard(eval_dir: Path, out_md: Path) -> Dict[str, Any]:
         if extra not in arms:
             arms.append(extra)
 
+    def _not_compared(arm_a: str, arm_b: str) -> Dict[str, str]:
+        reasons = {}
+        for sn in ALL_V22_SUITES:
+            if sn not in summaries[arm_a] or sn not in summaries[arm_b]:
+                continue
+            reason = pairing_problem(summaries[arm_b][sn], summaries[arm_a][sn])
+            if not reason and not all((eval_dir / f"{sn}_{a}.jsonl").is_file() for a in (arm_a, arm_b)):
+                reason = "rows missing"
+            if reason:
+                reasons[sn] = reason
+        return reasons
+
     def _paired_wl(arm_a: str, arm_b: str, unforced: bool = False) -> Tuple[int, int, float]:
         w = l = 0
         key = "rep_unforced_oks" if unforced else "rep_oks"
+        skip = _not_compared(arm_a, arm_b)
         for sn in ALL_V22_SUITES:
+            if sn in skip:
+                continue
             fa = eval_dir / f"{sn}_{arm_a}.jsonl"
             fb = eval_dir / f"{sn}_{arm_b}.jsonl"
             if not (fa.is_file() and fb.is_file()):
@@ -971,6 +1023,12 @@ def build_scorecard(eval_dir: Path, out_md: Path) -> Dict[str, Any]:
         for ref in ("stock_t1", "v22_t3", "stock_low_t1"):
             if cand == ref or ref not in summaries:
                 continue
+            skipped = _not_compared(cand, ref)
+            missing = "; ".join(f"`{sn}` ({why})" for sn, why in skipped.items())
+            if not (set(summaries[cand]) & set(summaries[ref]) & set(ALL_V22_SUITES)) - set(skipped):
+                report["paired_comparisons"][f"{cand}_vs_{ref}"] = {"not_compared": skipped}
+                lines.append(f"- **`{cand}` vs `{ref}`**: not compared: {missing or 'no suite in common'}")
+                continue
             w, l, pv = _paired_wl(cand, ref, unforced=False)
             wu, lu, pvu = _paired_wl(cand, ref, unforced=True)
             key = f"{cand}_vs_{ref}"
@@ -979,10 +1037,12 @@ def build_scorecard(eval_dir: Path, out_md: Path) -> Dict[str, Any]:
                 "budgeted_p": round(pv, 4),
                 "unforced_wl": [wu, lu],
                 "unforced_p": round(pvu, 4),
+                "not_compared": skipped,
             }
             lines.append(
                 f"- **`{cand}` vs `{ref}`**: Budgeted `W/L = +{w} / -{l}` (`p = {pv:.4f}`) · "
                 f"Unforced `W/L = +{wu} / -{lu}` (`p = {pvu:.4f}`)"
+                + (f" · **INCOMPLETE, not compared:** {missing}" if missing else "")
             )
 
     out_md.parent.mkdir(parents=True, exist_ok=True)
@@ -993,6 +1053,8 @@ def build_scorecard(eval_dir: Path, out_md: Path) -> Dict[str, Any]:
 
 
 def main() -> None:
+    from scripts.run_identity import TRUST_UNRECORDED_HELP
+
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--subworker", action="store_true")
     ap.add_argument("--batch-in", default="")
@@ -1020,6 +1082,7 @@ def main() -> None:
     ap.add_argument("--think-budget", type=int, default=28672)
     ap.add_argument("--stochastic-n", type=int, default=3)
     ap.add_argument("--only-suites", default="")
+    ap.add_argument("--trust-unrecorded", action="store_true", help=TRUST_UNRECORDED_HELP)
     ap.add_argument("--out-dir", default=os.environ.get("FAST_SLOW_EVAL_DIR", "outputs/fast_slow_v22/eval_8suite"))
     args = ap.parse_args()
 
@@ -1029,6 +1092,9 @@ def main() -> None:
     if args.build_scorecard:
         build_scorecard(Path(args.out_dir), Path(args.scorecard_md))
         return
+    from code_sandbox import require_sandbox
+
+    require_sandbox()
     apply_variant_preset(args)
     evaluate_arm(args)
 

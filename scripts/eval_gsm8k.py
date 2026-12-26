@@ -299,6 +299,8 @@ def run(args, model, tok, eos, items, fs_prefix, results):
                     eos_token_ids=list(eos),
                 )
                 finish = stats.finish_reason
+                if out_ids and out_ids[-1] in eos:
+                    out_ids.pop()  # the other engines leave the end token out as well
             else:
                 tokens = mx.array([ids])
                 cache = (

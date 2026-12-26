@@ -27,9 +27,7 @@ import json
 import os
 import random
 import re
-import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -38,6 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from code_sandbox import require_sandbox, run_python
 from verify_zero_contamination import build_eval_index, check_text_contaminated
 
 _INT_RE = re.compile(r"^-?\d{1,8}$")
@@ -102,31 +101,6 @@ def _norm_stdout(s: str) -> str:
     return "\n".join(ln.rstrip() for ln in s.replace("\r\n", "\n").strip().splitlines())
 
 
-def _child_env_single_thread() -> Dict[str, str]:
-    env = dict(os.environ)
-    env.update(
-        {
-            "OPENBLAS_NUM_THREADS": "1",
-            "OMP_NUM_THREADS": "1",
-            "MKL_NUM_THREADS": "1",
-            "VECLIB_MAXIMUM_THREADS": "1",
-            "NUMEXPR_NUM_THREADS": "1",
-        }
-    )
-    return env
-
-
-def _limit_cf_child_mem() -> None:
-    if sys.platform.startswith("linux"):
-        try:
-            import resource
-
-            resource.setrlimit(resource.RLIMIT_DATA, (2 * (1024**3), 2 * (1024**3)))
-            resource.setrlimit(resource.RLIMIT_AS, (6 * (1024**3), 6 * (1024**3)))
-        except Exception:
-            pass
-
-
 def _verify_codeforces_stdio(tests: List[Dict[str, str]], full_text: str, timeout_s: float = 3.0) -> Tuple[bool, str]:
     if "</think>" not in full_text:
         return False, "missing_think_close"
@@ -136,43 +110,18 @@ def _verify_codeforces_stdio(tests: List[Dict[str, str]], full_text: str, timeou
         return False, "empty_code"
     try:
         compile(code, "<cf_cand>", "exec")
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False, "syntax_error"
 
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
-        tf.write(code)
-        script_path = tf.name
-
-    try:
-        for t_idx, tc in enumerate(tests[:6]):
-            inp = str(tc.get("input") or "")
-            exp = _norm_stdout(str(tc.get("output") or ""))
-            try:
-                proc = subprocess.run(
-                    [sys.executable, "-I", script_path],
-                    input=inp,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_s,
-                    start_new_session=True,
-                    env=_child_env_single_thread(),
-                    preexec_fn=_limit_cf_child_mem if sys.platform.startswith("linux") else None,
-                )
-            except subprocess.TimeoutExpired:
-                return False, f"timeout_tc{t_idx}"
-            except Exception as exc:
-                return False, f"exec_err:{type(exc).__name__}"
-            if proc.returncode != 0:
-                return False, f"rc{proc.returncode}_tc{t_idx}"
-            got = _norm_stdout(proc.stdout)
-            if got != exp:
-                return False, f"wa_tc{t_idx}"
-        return True, "ok"
-    finally:
-        try:
-            os.unlink(script_path)
-        except OSError:
-            pass
+    for t_idx, tc in enumerate(tests[:6]):
+        res = run_python(code, stdin=str(tc.get("input") or ""), timeout_s=timeout_s)
+        if res.stopped:
+            return False, f"{res.stopped}_tc{t_idx}"
+        if not res.ok:
+            return False, f"rc{res.returncode}_tc{t_idx}"
+        if _norm_stdout(res.stdout) != _norm_stdout(str(tc.get("output") or "")):
+            return False, f"wa_tc{t_idx}"
+    return True, "ok"
 
 
 def _load_hard_math_prompts(
@@ -528,6 +477,8 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=20261207)
     ap.add_argument("--dry-run-pool", action="store_true")
     args = ap.parse_args()
+    if not args.dry_run_pool:
+        require_sandbox()
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

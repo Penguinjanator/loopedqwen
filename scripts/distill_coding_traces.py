@@ -34,10 +34,11 @@ from typing import Any, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from code_sandbox import require_sandbox
 from data.coding_tasks import (
     build_coding_split,
+    check_model_code,
     load_external_coding_dataset,
-    run_code_tests,
 )
 
 CODE_BLOCK_RE = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL)
@@ -85,12 +86,16 @@ def verify_and_record(
     reasoning: Optional[str],
     answer: str,
     max_think_chars: int,
+    allow_unverified: bool = False,
 ) -> tuple[Optional[dict], str]:
     if not answer:
         return None, "no_answer"
-    if item.get("tests"):
+    if not item.get("tests"):
+        if not allow_unverified:
+            return None, "no_tests"
+    else:
         code = extract_python_code(answer)
-        if not run_code_tests(code, item["tests"]):
+        if check_model_code(code, item["tests"]) != "ok":
             return None, "test_fail"
     rec = {
         "task": "code_distilled",
@@ -98,6 +103,8 @@ def verify_and_record(
         "reasoning": compact_reasoning(reasoning, max_think_chars),
         "answer": answer,
     }
+    if not item.get("tests"):
+        rec["verified"] = False
     return rec, "ok"
 
 
@@ -289,7 +296,7 @@ def _run_batch_engine(
                     raw_text = tok.decode(out_ids)
                     reasoning, answer = split_think(raw_text, thinking_enabled=True)
                     rec, status = verify_and_record(
-                        item, reasoning, answer, args.max_think_chars
+                        item, reasoning, answer, args.max_think_chars, args.allow_unverified
                     )
                     elapsed = max(1e-3, time.time() - t0)
                     agg_tps = emitted_total / elapsed
@@ -436,7 +443,7 @@ def _run_api_engine(
                 elapsed = max(1e-3, time.time() - t0)
                 tps = comp_total / elapsed if comp_total else 0.0
                 rec, status = verify_and_record(
-                    item, reasoning, answer, args.max_think_chars
+                    item, reasoning, answer, args.max_think_chars, args.allow_unverified
                 )
                 if rec is not None and kept < target_goal:
                     fh.write(json.dumps(rec) + "\n")
@@ -537,6 +544,7 @@ def _run_mtp_engine(
                     think_cap=eff_think_cap,
                     stats_out=stats,
                 )
+                if s.token not in eos_ids
             ]
         else:
             out_ids = _decode_pipelined_fallback(
@@ -555,7 +563,7 @@ def _run_mtp_engine(
         raw_text = tok.decode(out_ids)
         reasoning, answer = split_think(raw_text, thinking_enabled=True)
         rec, status = verify_and_record(
-            item, reasoning, answer, args.max_think_chars
+            item, reasoning, answer, args.max_think_chars, args.allow_unverified
         )
         if rec is not None:
             fh.write(json.dumps(rec) + "\n")
@@ -596,6 +604,11 @@ def main():
     ap.add_argument("--no-mtp", action="store_true")
     ap.add_argument("--num-draft-tokens", type=int, default=1)
     ap.add_argument("--prompts", default=None, help="Optional external prompt JSONL/Parquet")
+    ap.add_argument(
+        "--allow-unverified",
+        action="store_true",
+        help="Also keep answers to --prompts rows without a `tests` column (marked `verified: false`)",
+    )
     ap.add_argument("--n", type=int, default=300, help="Candidate prompt pool size")
     ap.add_argument(
         "--target-kept",
@@ -612,6 +625,7 @@ def main():
     ap.add_argument("--no-resume", action="store_true", help="Overwrite --out instead of resuming")
     ap.add_argument("--out", default="data/distilled_coding.jsonl")
     args = ap.parse_args()
+    require_sandbox()
 
     engine = args.engine or ("api" if args.api_url else "batch")
     if engine == "api" and not args.api_url:
@@ -619,6 +633,12 @@ def main():
 
     if args.prompts:
         source_items = load_external_coding_dataset(args.prompts, limit=args.n)
+        untested = sum(not item.get("tests") for item in source_items)
+        if untested == len(source_items) and not args.allow_unverified:
+            ap.error(f"no row of {args.prompts} has `tests`, so no answer can be checked (see --allow-unverified)")
+        if untested:
+            fate = "kept without a check" if args.allow_unverified else "skipped"
+            print(f"[distill] {untested} of {len(source_items)} rows have no tests: {fate}", flush=True)
     else:
         source_items = build_coding_split("train", args.n, seed=args.seed)
 
@@ -694,7 +714,8 @@ def main():
                 seen_prompts,
             )
 
-    print(f"distilled {kept} verified coding traces -> {out_path}", flush=True)
+    kind = "coding traces, some of them unverified" if args.allow_unverified else "verified coding traces"
+    print(f"distilled {kept} {kind} -> {out_path}", flush=True)
 
 
 if __name__ == "__main__":

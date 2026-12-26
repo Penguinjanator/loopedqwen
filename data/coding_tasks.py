@@ -68,7 +68,11 @@ SAFE_BUILTINS = {
 
 
 def run_code_tests(code: str, tests: str) -> bool:
-    """Execute ``code`` followed by ``tests`` in a restricted namespace."""
+    """Execute this module's own ``code`` and ``tests`` in this process, with few builtins.
+
+    Only for the generated tasks below. It confines nothing, and it fails any code with an import or
+    a class: a model's answer goes through ``check_model_code``.
+    """
     ns: Dict[str, Any] = {"__builtins__": dict(SAFE_BUILTINS)}
     try:
         exec(code, ns, ns)
@@ -76,6 +80,20 @@ def run_code_tests(code: str, tests: str) -> bool:
         return True
     except Exception:
         return False
+
+
+def check_model_code(code: str, tests: str, timeout_s: float = 8.0) -> str:
+    """Run a model's ``code`` and then ``tests`` as normal Python in the sandbox.
+
+    Returns "ok", or one line on what went wrong.
+    """
+    from code_sandbox import run_tests
+
+    main = (
+        "import sys\nsys.path.insert(0, '.')\nimport solution\n"
+        "exec(compile(open('tests.py', encoding='utf-8').read(), 'tests.py', 'exec'), vars(solution))\n"
+    )
+    return run_tests(main, files={"solution.py": code, "tests.py": tests}, timeout_s=timeout_s).reason
 
 
 def _verify_pair(buggy: str, gold: str, tests: str) -> None:
@@ -700,7 +718,7 @@ def load_external_coding_dataset(
     """Load external JSONL or Parquet coding traces for ``train_loop.py``.
 
     Supported row schemas:
-      * ``{"prompt": str, "reasoning": Optional[str], "answer": str}``
+      * ``{"prompt": str, "reasoning": Optional[str], "answer": str, "tests": Optional[str]}``
       * ``{"messages": [{"role": ..., "content": ..., "reasoning_content": ...}]}``
     """
     p = Path(path)
@@ -739,6 +757,7 @@ def load_external_coding_dataset(
                     "prompt": r["prompt"],
                     "reasoning": r.get("reasoning"),
                     "answer": r["answer"],
+                    "tests": r.get("tests"),
                 }
             )
     return normalized

@@ -141,7 +141,8 @@ def gen_graph(rng: random.Random) -> dict:
         if cur not in nxt:
             break
         cur = nxt[cur]
-    chain = ", ".join(f"{k}->{v}" for k, v in nxt.items())
+    # Sorted by node: in the order of the walk, counting to the hops-th pair would give the answer.
+    chain = ", ".join(f"{k}->{v}" for k, v in sorted(nxt.items()))
     prompt = (
         f"Follow the pointer map: {chain}.\n"
         f"Start at node {start} and follow next {hops} times. Which node do you end on? "

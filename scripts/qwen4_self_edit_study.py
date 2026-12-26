@@ -32,7 +32,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import safetensors.torch as st_torch
@@ -45,6 +45,8 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from curate_qwen4_v11_rows import build_forbidden_index, is_contaminated, norm_text
+from code_sandbox import require_sandbox
+from run_identity import GRADING, checkpoint_id, content_id, differences, set_aside
 from eval_public_coding import (
     build_aime_prompt,
     build_lcb_prompt,
@@ -640,7 +642,7 @@ def grade_cluster_generation(entry: dict, raw_text: str, finish_reason: str) -> 
     if "</think>" not in raw_text:
         return {"passed": False, "failure_class": "unclosed_think", "extracted": False}
     if entry["kind"] == "aime":
-        ok = bool(grade_aime(entry["item"], raw_text))
+        ok = bool(grade_aime(entry["item"], raw_text, True))
         return {
             "passed": ok,
             "failure_class": "pass" if ok else "wrong_answer",
@@ -1306,7 +1308,7 @@ def run_t3_study(args: argparse.Namespace) -> None:
     else:
         prac_v11 = prac_v10
 
-    if _rank_key(prac_v11) >= _rank_key(prac_v10):
+    if prac_v11 is not prac_v10 and _rank_key(prac_v11) >= _rank_key(prac_v10):
         start_tag, start_v1, start_v3, start_prac = "v11_t3", v11_v1, v11_v3, prac_v11
     else:
         start_tag, start_v1, start_v3, start_prac = "v10_t3", v10_v1, v10_v3, prac_v10
@@ -1423,6 +1425,76 @@ def run_t3_study(args: argparse.Namespace) -> None:
         best_editor["passed_val32_gate"] = _passes_strict_val_gate(vr_ed, val_base)
         print(f"[Val32 {best_editor['id']}] acc={vr_ed['acc_pct']}% gate={best_editor['passed_val32_gate']}", flush=True)
 
+    selection = {
+        "study": _study_identity(args, splits),
+        "bind_gate": bind_rep,
+        "starting_adapter": start_tag,
+        "knob_spec": knob_spec,
+        "practice32_v10": {k: v for k, v in prac_v10.items() if k != "rows"},
+        "practice32_v11": {k: v for k, v in prac_v11.items() if k != "rows"},
+        "val32_baseline": {k: v for k, v in val_base.items() if k != "rows"},
+        "lhs_candidates": lhs_records,
+        "best_lhs": best_lhs,
+        "editor_sessions": editor_sessions,
+        "best_editor": best_editor,
+    }
+    (out_dir / SELECTION_FILE).write_text(json.dumps(selection, indent=2), encoding="utf-8")
+    _finish_t3_study(args, llm, tok, selection, splits)
+    print("[t3-study] COMPLETE!", flush=True)
+
+
+SELECTION_FILE = "t3_study_selection.json"
+
+
+def _study_identity(args: argparse.Namespace, splits: Dict[str, Any]) -> Dict[str, Any]:
+    v11 = args.v11_ckpt if args.v11_ckpt and Path(args.v11_ckpt).is_file() else args.v10_ckpt
+    return {
+        "model": str(args.model),
+        "v10": checkpoint_id(str(args.v10_ckpt)),
+        "v11": checkpoint_id(str(v11)),
+        "splits": content_id({k: splits[k] for k in ("practice32", "val32", "final_clusters")}),
+        "grading": GRADING,
+    }
+
+
+def _measured_once(path: Path, identity: Dict[str, Any], measure: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
+    """The result in ``path`` if it is one of this adapter, model and split; else it is measured."""
+    if path.is_file():
+        result = json.loads(path.read_text(encoding="utf-8"))
+        why = differences(result.get("identity"), identity)
+        if not why:
+            print(f"[cached] {path.name}", flush=True)
+            return result
+        set_aside([path], why)
+    result = {**measure(), "identity": identity}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    return result
+
+
+def _finish_t3_study(
+    args: argparse.Namespace, llm: Any, tok: Any, selection: Dict[str, Any], splits: Dict[str, Any]
+) -> None:
+    """Everything after the selection: final arms, router suites, the FP8 reference and the summary."""
+    out_dir = Path(args.out_dir)
+    final_clusters = splits["final_clusters"]
+    v10_v1 = Path(args.v10_ckpt)
+    v10_v3 = ensure_alesha_v3_pair(v10_v1)
+    v11_v1 = Path(args.v11_ckpt) if args.v11_ckpt and Path(args.v11_ckpt).is_file() else v10_v1
+    v11_v3 = ensure_alesha_v3_pair(v11_v1)
+    start_v3 = v11_v3 if selection["starting_adapter"] == "v11_t3" else v10_v3
+    best_lhs, best_editor = selection["best_lhs"], selection["best_editor"]
+
+    def load(ckpt: str, omega: float) -> None:
+        llm.collective_rpc("reload_loop_adapters", args=(ckpt,))
+        llm.collective_rpc("set_loop_cd_omega", args=(float(omega),))
+        llm.collective_rpc("set_loop_cd_thinking", args=(True,))
+
+    def identity(ckpt: str, omega: float) -> Dict[str, Any]:
+        study = selection["study"]
+        return {"model": study["model"], "splits": study["splits"], "grading": study["grading"],
+                "checkpoint": checkpoint_id(str(ckpt)), "omega": float(omega)}
+
     # 5. Same-Pod `Final x 2 seeds` (`temp=0.6, top_p=0.95, top_k=20, cap=28,672`) across all T=3 arms!
     final_t3_arms: List[Tuple[str, str, float]] = [
         ("v10_t3", str(v10_v3), 0.0),
@@ -1438,18 +1510,14 @@ def run_t3_study(args: argparse.Namespace) -> None:
 
     final_results_t3: Dict[str, Any] = {}
     for arm_name, ckpt_p, om_val in final_t3_arms:
-        arm_cache_file = out_dir / f"final2x_{arm_name}.json"
-        if arm_cache_file.is_file():
-            final_results_t3[arm_name] = json.loads(arm_cache_file.read_text(encoding="utf-8"))
-            print(f"[Final 2x {arm_name}] (cached) acc={final_results_t3[arm_name]['acc_pct']}%", flush=True)
-            continue
-        llm.collective_rpc("reload_loop_adapters", args=(ckpt_p,))
-        llm.collective_rpc("set_loop_cd_omega", args=(float(om_val),))
-        llm.collective_rpc("set_loop_cd_thinking", args=(True,))
-        f_res = _eval_cluster_split_vllm(
-            llm, tok, final_clusters, max_tokens=28672, temp=0.6, top_p=0.95, top_k=20, n_seeds=2, seed_base=42
-        )
-        arm_cache_file.write_text(json.dumps(f_res, indent=2), encoding="utf-8")
+
+        def final_arm() -> Dict[str, Any]:
+            load(ckpt_p, om_val)
+            return _eval_cluster_split_vllm(
+                llm, tok, final_clusters, max_tokens=28672, temp=0.6, top_p=0.95, top_k=20, n_seeds=2, seed_base=42
+            )
+
+        f_res = _measured_once(out_dir / f"final2x_{arm_name}.json", identity(ckpt_p, om_val), final_arm)
         final_results_t3[arm_name] = f_res
         print(
             f"[Final 2x {arm_name}] acc={f_res['acc_pct']}% subsets={f_res['subsets']} "
@@ -1458,179 +1526,71 @@ def run_t3_study(args: argparse.Namespace) -> None:
         )
 
     # 6. Auxiliary `always_t3` suites (`HE+ 164` + `BFCL 120` + `180`-item Uniform-Flag pool) for Exp A1 Router
-    llm.collective_rpc("reload_loop_adapters", args=(str(start_v3),))
-    llm.collective_rpc("set_loop_cd_omega", args=(0.0,))
-    router_t3 = _eval_aux_router_suites_vllm(
-        llm, tok, out_dir / "_bench_cache", final_clusters, is_t1_worker=False
-    )
-    (out_dir / "router_t3_suites.json").write_text(json.dumps(router_t3, indent=2), encoding="utf-8")
-
-    # 7. Also score `fp8_master` (`eval_60` greedy `cap=16384`) right here while the FP8 vLLM engine is warm (`[CRITICAL-5.5]`)!
-    fp8_q_out = out_dir / "exp_c_quant" / "quant_eval_fp8_master.json"
-    if not fp8_q_out.is_file():
-        fp8_q_out.parent.mkdir(parents=True, exist_ok=True)
-        aime_30 = [c for c in final_clusters if c["kind"] == "aime"][:30]
-        lcb_mh_30 = [
-            c for c in final_clusters if c["kind"] == "lcb" and c.get("difficulty") in ("medium", "hard")
-        ][:30]
-        eval_60 = aime_30 + lcb_mh_30
-        llm.collective_rpc("reload_loop_adapters", args=(str(v11_v3),))
-        llm.collective_rpc("set_loop_cd_omega", args=(0.0,))
-        llm.collective_rpc("set_loop_cd_thinking", args=(True,))
-        q_fp8 = _eval_cluster_split_vllm(llm, tok, eval_60, max_tokens=16384, temp=0.0, top_p=1.0, top_k=-1, n_seeds=1)
-        q_fp8["arm"] = "fp8_master"
-        q_fp8["model_path"] = str(args.model)
-        q_fp8["adapter_ckpt"] = str(v11_v3)
-        fp8_q_out.write_text(json.dumps(q_fp8, indent=2), encoding="utf-8")
-        print(f"[Exp C :: fp8_master (warm)] acc={q_fp8['acc_pct']}% mean_tok={q_fp8['mean_tokens']}", flush=True)
-
-    t3_summary = {
-        "bind_gate": bind_rep,
-        "starting_adapter": start_tag,
-        "practice32_v10": {k: v for k, v in prac_v10.items() if k != "rows"},
-        "practice32_v11": {k: v for k, v in prac_v11.items() if k != "rows"},
-        "val32_baseline": {k: v for k, v in val_base.items() if k != "rows"},
-        "lhs_candidates": lhs_records,
-        "best_lhs": best_lhs,
-        "editor_sessions": editor_sessions,
-        "best_editor": best_editor,
-        "final_t3_arms": {
-            k: { sk: sv for sk, sv in v.items() if sk != "rows" } for k, v in final_results_t3.items()
-        },
-    }
-    (out_dir / "t3_study_summary.json").write_text(json.dumps(t3_summary, indent=2), encoding="utf-8")
-    print("[t3-study] COMPLETE!", flush=True)
-
-
-def run_resume_t3_final(args: argparse.Namespace) -> None:
-    """Resume from completed Practice32 / LHS / Self-Editor / Val32 + cached `final2x_*.json` arms,
-    running only the missing `Final x 2` T=3 arms (`v10_t3_cd015`, `best_editor_raw_t3`),
-    `router_t3_suites.json`, and `quant_eval_fp8_master.json`.
-    """
-    from qwen4_chat_utils import load_tokenizer_safe
-
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    splits = json.loads((out_dir / "frozen_splits_data.json").read_text(encoding="utf-8"))
-    final_clusters = splits["final_clusters"]
-
-    v10_v1 = Path(args.v10_ckpt)
-    v10_v3 = ensure_alesha_v3_pair(v10_v1)
-    v11_v1 = Path(args.v11_ckpt) if args.v11_ckpt and Path(args.v11_ckpt).is_file() else v10_v1
-    v11_v3 = ensure_alesha_v3_pair(v11_v1)
-
-    knob_spec = calibrate_knob_spec(v10_v1)
-    (out_dir / "knob_spec.json").write_text(json.dumps(knob_spec, indent=2), encoding="utf-8")
-    cand_dir = out_dir / "candidates"
-    cand_dir.mkdir(parents=True, exist_ok=True)
-
-    # Deterministically rematerialize exact `lhs_5` and `ed_s3_r1` safetensors (`sha256` verified)
-    lhs_5_theta = [0.8022, -0.4346, -0.5945, 0.1711, -0.4413, -0.4309]
-    ed_s3_r1_theta = [0.5, 0.35, 0.25, 0.35, 0.45, 0.25]
-    erec_lhs5 = apply_six_knob_edit(v10_v1, cand_dir / "lhs_5.safetensors", lhs_5_theta, knob_spec)
-    erec_ed = apply_six_knob_edit(v10_v1, cand_dir / "ed_s3_r1.safetensors", ed_s3_r1_theta, knob_spec)
-
-    tok = load_tokenizer_safe(args.model)
-    llm = _init_qwen4_vllm(args.model, init_v3_ckpt=str(v10_v3), control_t1=False, max_model_len=34816)
-    bind_rep = _verify_vllm_adapter_bind(llm, tok, v10_v3)
-
-    final_t3_arms: List[Tuple[str, str, float]] = [
-        ("v10_t3", str(v10_v3), 0.0),
-        ("v10_t3_cd015", str(v10_v3), 0.15),
-        ("v11_t3", str(v11_v3), 0.0),
-        ("v11_t3_cd015", str(v11_v3), 0.15),
-        ("best_lhs_raw_t3", erec_lhs5["alesha_v3_ckpt"], 0.0),
-        ("best_editor_raw_t3", erec_ed["alesha_v3_ckpt"], 0.0),
-    ]
-
-    final_results_t3: Dict[str, Any] = {}
-    for arm_name, ckpt_p, om_val in final_t3_arms:
-        arm_cache_file = out_dir / f"final2x_{arm_name}.json"
-        if arm_cache_file.is_file():
-            final_results_t3[arm_name] = json.loads(arm_cache_file.read_text(encoding="utf-8"))
-            print(f"[Final 2x {arm_name}] (cached) acc={final_results_t3[arm_name]['acc_pct']}%", flush=True)
-            continue
-        llm.collective_rpc("reload_loop_adapters", args=(ckpt_p,))
-        llm.collective_rpc("set_loop_cd_omega", args=(float(om_val),))
-        llm.collective_rpc("set_loop_cd_thinking", args=(True,))
-        f_res = _eval_cluster_split_vllm(
-            llm, tok, final_clusters, max_tokens=28672, temp=0.6, top_p=0.95, top_k=20, n_seeds=2, seed_base=42
-        )
-        arm_cache_file.write_text(json.dumps(f_res, indent=2), encoding="utf-8")
-        final_results_t3[arm_name] = f_res
-        print(
-            f"[Final 2x {arm_name}] acc={f_res['acc_pct']}% subsets={f_res['subsets']} "
-            f"mean_tok={f_res['mean_tokens']} tok/s={f_res['tok_per_sec']}",
-            flush=True,
-        )
-
-    r_t3_path = out_dir / "router_t3_suites.json"
-    if not r_t3_path.is_file():
-        llm.collective_rpc("reload_loop_adapters", args=(str(v10_v3),))
-        llm.collective_rpc("set_loop_cd_omega", args=(0.0,))
-        router_t3 = _eval_aux_router_suites_vllm(
+    def router_suites() -> Dict[str, Any]:
+        load(str(start_v3), 0.0)
+        return _eval_aux_router_suites_vllm(
             llm, tok, out_dir / "_bench_cache", final_clusters, is_t1_worker=False
         )
-        r_t3_path.write_text(json.dumps(router_t3, indent=2), encoding="utf-8")
 
-    fp8_q_out = out_dir / "exp_c_quant" / "quant_eval_fp8_master.json"
-    if not fp8_q_out.is_file():
-        fp8_q_out.parent.mkdir(parents=True, exist_ok=True)
+    _measured_once(out_dir / "router_t3_suites.json", identity(str(start_v3), 0.0), router_suites)
+
+    # 7. Also score `fp8_master` (`eval_60` greedy `cap=16384`) right here while the FP8 vLLM engine is warm (`[CRITICAL-5.5]`)!
+    def fp8_reference() -> Dict[str, Any]:
         aime_30 = [c for c in final_clusters if c["kind"] == "aime"][:30]
         lcb_mh_30 = [
             c for c in final_clusters if c["kind"] == "lcb" and c.get("difficulty") in ("medium", "hard")
         ][:30]
-        eval_60 = aime_30 + lcb_mh_30
-        llm.collective_rpc("reload_loop_adapters", args=(str(v11_v3),))
-        llm.collective_rpc("set_loop_cd_omega", args=(0.0,))
-        llm.collective_rpc("set_loop_cd_thinking", args=(True,))
-        q_fp8 = _eval_cluster_split_vllm(llm, tok, eval_60, max_tokens=16384, temp=0.0, top_p=1.0, top_k=-1, n_seeds=1)
-        q_fp8["arm"] = "fp8_master"
-        q_fp8["model_path"] = str(args.model)
-        q_fp8["adapter_ckpt"] = str(v11_v3)
-        fp8_q_out.write_text(json.dumps(q_fp8, indent=2), encoding="utf-8")
-        print(f"[Exp C :: fp8_master (warm)] acc={q_fp8['acc_pct']}% mean_tok={q_fp8['mean_tokens']}", flush=True)
+        load(str(v11_v3), 0.0)
+        q_fp8 = _eval_cluster_split_vllm(
+            llm, tok, aime_30 + lcb_mh_30, max_tokens=16384, temp=0.0, top_p=1.0, top_k=-1, n_seeds=1
+        )
+        return {**q_fp8, "arm": "fp8_master", "model_path": str(args.model), "adapter_ckpt": str(v11_v3)}
+
+    q_fp8 = _measured_once(
+        out_dir / "exp_c_quant" / "quant_eval_fp8_master.json", identity(str(v11_v3), 0.0), fp8_reference
+    )
+    print(f"[Exp C :: fp8_master (warm)] acc={q_fp8['acc_pct']}% mean_tok={q_fp8['mean_tokens']}", flush=True)
 
     t3_summary = {
-        "bind_gate": bind_rep,
-        "starting_adapter": "v10_t3",
-        "practice32_v10": {"acc_pct": 50.0, "median_tokens": 5518.5},
-        "practice32_v11": {"acc_pct": 34.38, "median_tokens": 12288.0},
-        "val32_baseline": {"acc_pct": 37.5, "median_tokens": 6955.5},
-        "lhs_candidates": [
-            {"id": "lhs_0", "theta": [0.253, 0.4882, 0.8109, -0.1485, -0.9307, -0.1693], "practice32": {"acc_pct": 40.62, "median_tokens": 12065.0}},
-            {"id": "lhs_1", "theta": [-0.8292, 0.1929, -0.8868, -0.4836, -0.0674, 0.5773], "practice32": {"acc_pct": 37.5, "median_tokens": 12288.0}},
-            {"id": "lhs_2", "theta": [-0.4207, 0.7822, -0.2817, 0.5538, 0.6049, -0.7982], "practice32": {"acc_pct": 43.75, "median_tokens": 12288.0}},
-            {"id": "lhs_3", "theta": [0.5758, -0.2741, 0.4828, 0.8603, 0.1286, 0.904], "practice32": {"acc_pct": 25.0, "median_tokens": 12288.0}},
-            {"id": "lhs_4", "theta": [-0.2269, -0.8923, 0.0679, -0.7435, 0.8749, 0.2349], "practice32": {"acc_pct": 37.5, "median_tokens": 12288.0}},
-            {"id": "lhs_5", "theta": lhs_5_theta, "practice32": {"acc_pct": 43.75, "median_tokens": 10331.0}},
-        ],
-        "best_lhs": {
-            "id": "lhs_5",
-            "theta": lhs_5_theta,
-            "edit": erec_lhs5,
-            "practice32": {"acc_pct": 43.75, "median_tokens": 10331.0},
-            "val32": {"acc_pct": 46.88},
-            "passed_val32_gate": True,
-        },
-        "editor_sessions": [
-            {"session_id": 1, "r1_theta": [0.55, 0.25, 0.65, 0.4, 0.55, 0.15], "r1_acc_pct": 37.5, "r2_action": "WITHDRAW"},
-            {"session_id": 2, "r1_action": "WITHDRAW"},
-            {"session_id": 3, "r1_theta": ed_s3_r1_theta, "r1_acc_pct": 50.0, "r1_median_tokens": 10446.5, "r2_action": "WITHDRAW"},
-        ],
-        "best_editor": {
-            "id": "ed_s3_r1",
-            "theta": ed_s3_r1_theta,
-            "edit": erec_ed,
-            "practice32": {"acc_pct": 50.0, "median_tokens": 10446.5},
-            "val32": {"acc_pct": 37.5},
-            "passed_val32_gate": False,
-        },
+        **selection,
         "final_t3_arms": {
             k: {sk: sv for sk, sv in v.items() if sk != "rows"} for k, v in final_results_t3.items()
         },
     }
     (out_dir / "t3_study_summary.json").write_text(json.dumps(t3_summary, indent=2), encoding="utf-8")
+
+
+def run_resume_t3_final(args: argparse.Namespace) -> None:
+    """Finish a T=3 study that ended after its selection: run what is missing of the final arms,
+    `router_t3_suites.json` and `quant_eval_fp8_master.json`, and write the summary.
+    """
+    from qwen4_chat_utils import load_tokenizer_safe
+
+    out_dir = Path(args.out_dir)
+    selection_path = out_dir / SELECTION_FILE
+    if not selection_path.is_file():
+        raise SystemExit(f"{selection_path} is missing: the study did not get through its selection. Run t3-study.")
+    selection = json.loads(selection_path.read_text(encoding="utf-8"))
+    splits = json.loads((out_dir / "frozen_splits_data.json").read_text(encoding="utf-8"))
+    why = differences(selection["study"], _study_identity(args, splits))
+    if why:
+        raise SystemExit(f"{selection_path} is of another study: {'; '.join(why)}")
+
+    # The edited adapters are made again from their knob values, and must come out the same
+    start_v1 = Path(args.v11_ckpt if selection["starting_adapter"] == "v11_t3" else args.v10_ckpt)
+    for best in filter(None, (selection["best_lhs"], selection["best_editor"])):
+        edit = apply_six_knob_edit(
+            start_v1, out_dir / "candidates" / f"{best['id']}.safetensors", best["theta"], selection["knob_spec"]
+        )
+        if edit["sha256"] != best["edit"]["sha256"]:
+            raise SystemExit(f"{best['id']} is not the adapter that was selected: its sha256 differs")
+        best["edit"] = edit
+
+    v10_v3 = ensure_alesha_v3_pair(Path(args.v10_ckpt))
+    tok = load_tokenizer_safe(args.model)
+    llm = _init_qwen4_vllm(args.model, init_v3_ckpt=str(v10_v3), control_t1=False, max_model_len=34816)
+    _verify_vllm_adapter_bind(llm, tok, v10_v3)
+    _finish_t3_study(args, llm, tok, selection, splits)
     print("[resume-t3-final] COMPLETE!", flush=True)
 
 
@@ -1647,13 +1607,15 @@ def run_t1_study(args: argparse.Namespace) -> None:
     llm = _init_qwen4_vllm(args.model, init_v3_ckpt=str(v10_v3), control_t1=True, max_model_len=34816)
     llm.collective_rpc("reload_loop_adapters", args=("none",))
 
-    arm_cache_file = out_dir / "final2x_stock_t1.json"
-    if not arm_cache_file.is_file():
-        f_t1 = _eval_cluster_split_vllm(
+    study = _study_identity(args, splits)
+    f_t1 = _measured_once(
+        out_dir / "final2x_stock_t1.json",
+        {"model": study["model"], "splits": study["splits"], "grading": study["grading"], "checkpoint": None},
+        lambda: _eval_cluster_split_vllm(
             llm, tok, final_clusters, max_tokens=28672, temp=0.6, top_p=0.95, top_k=20, n_seeds=2, seed_base=42
-        )
-        arm_cache_file.write_text(json.dumps(f_t1, indent=2), encoding="utf-8")
-        print(f"[Final 2x stock_t1] acc={f_t1['acc_pct']}% subsets={f_t1['subsets']} mean_tok={f_t1['mean_tokens']}", flush=True)
+        ),
+    )
+    print(f"[Final 2x stock_t1] acc={f_t1['acc_pct']}% subsets={f_t1['subsets']} mean_tok={f_t1['mean_tokens']}", flush=True)
 
     router_t1 = _eval_aux_router_suites_vllm(
         llm, tok, out_dir / "_bench_cache", final_clusters, is_t1_worker=True
@@ -1668,7 +1630,8 @@ def finalize_scorecard(args: argparse.Namespace) -> None:
     arms: Dict[str, dict] = {}
     for fp in sorted(out_dir.glob("final2x_*.json")):
         arm_name = fp.stem[len("final2x_") :]
-        arms[arm_name] = json.loads(fp.read_text(encoding="utf-8"))
+        if arm_name == "stock_t1" or arm_name in t3_sum["final_t3_arms"]:
+            arms[arm_name] = json.loads(fp.read_text(encoding="utf-8"))
 
     start_tag = t3_sum["starting_adapter"]
     best_lhs = t3_sum["best_lhs"]
@@ -1799,6 +1762,8 @@ def main() -> None:
     ap.add_argument("--mlx-model-dir", type=Path, default=None)
     args = ap.parse_args()
 
+    if args.mode in ("t3-study", "resume-t3-final", "t1-study"):
+        require_sandbox()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if args.mode == "prepare-splits":
         splits = build_frozen_splits(

@@ -54,6 +54,8 @@ def main() -> None:
     ap.add_argument("--hf-out-prefix", default="v3_runs/vllm_eval_stage1a_80k")
     ap.add_argument("--local-out", default="runs/v3_bugopt/vllm_eval_stage1a_80k")
     ap.add_argument("--prev-dir", default="runs/v3_bugopt/vllm_eval_stage1a_600")
+    ap.add_argument("--trust-unrecorded", action="store_true",
+                    help="Reuse earlier results that do not say which checkpoint and settings they came from")
     ap.add_argument("--label", default="uncapped_80k")
     args = ap.parse_args()
 
@@ -169,7 +171,11 @@ mkdir -p /workspace/loopedqwen/data/public_benchmarks /workspace/loopedqwen/runs
         files_to_scp = [
             "vllm_looped_qwen38/vllm_looped_qwen38/modeling_looped_qwen3_5.py",
             "vllm_looped_qwen38/vllm_looped_qwen38/worker_ext.py",
+            "code_sandbox.py",
             "scripts/eval_public_coding.py",
+            "scripts/eval_public_mlx_serve.py",
+            "scripts/run_identity.py",
+            "scripts/vllm_eval_grid.py",
             "scripts/vllm_eval_uncapped.py",
             "scripts/vllm_verify_v31.py",
             "data/aime.parquet",
@@ -208,6 +214,7 @@ mkdir -p /workspace/loopedqwen/data/public_benchmarks /workspace/loopedqwen/runs
         max_secs = args.max_mins * 60
         clamp_arg = f"--clamp-pass-idx {args.clamp_pass_idx}" if args.clamp_pass_idx else ""
         cd_arg = f"--cd-specs {args.cd_specs}" if args.cd_specs else ""
+        trust_arg = "--trust-unrecorded" if args.trust_unrecorded else ""
         if args.mode == "v31-verify":
             dl_and_run_block = f"""echo "[{args.label}] Downloading Qwen/Qwen3.8-27B + winning v3.1 ckpt_200 via hf_transfer..."
 mkdir -p runs/v31_recovery
@@ -224,7 +231,7 @@ mv runs/v3_bugopt/eval_ckpt/v31_recovery/* runs/v31_recovery/
   --ckpt-dir runs/v31_recovery \\
   --out-dir {args.local_out} \\
   --hf-repo {args.hf_repo} \\
-  --hf-out-prefix {args.hf_out_prefix}"""
+  --hf-out-prefix {args.hf_out_prefix} {trust_arg}"""
         else:
             dl_and_run_block = f"""echo "[{args.label}] Downloading Qwen/Qwen3.8-27B + {args.ckpt_name} via hf_transfer..."
 /opt/vllm/bin/python -c "
@@ -245,7 +252,7 @@ mv runs/v3_bugopt/eval_ckpt/{args.ckpt_hf_prefix}/* runs/v3_bugopt/eval_ckpt/
   --out-dir {args.local_out} \\
   --prev-dir {prev_remote} {clamp_arg} \\
   --hf-repo {args.hf_repo} \\
-  --hf-out-prefix {args.hf_out_prefix}"""
+  --hf-out-prefix {args.hf_out_prefix} {trust_arg}"""
 
         end_of_job = exit_trap(
             "vllm_uncapped",

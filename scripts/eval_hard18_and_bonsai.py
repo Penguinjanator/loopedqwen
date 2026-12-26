@@ -62,6 +62,9 @@ def main() -> None:
         grade_livecodebench,
     )
     from scripts.eval_public_mlx_serve import build_gpqa_prompt, grade_gpqa
+    from code_sandbox import require_sandbox
+
+    require_sandbox()
 
     out_dir = root / "runs" / "mixed468_exp" / "hard18"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -148,9 +151,9 @@ def main() -> None:
         if kind == "he":
             return grade_humaneval_plus(q["item"], extract_code(raw_text, True))
         if kind == "gpqa":
-            return grade_gpqa(q["item"], raw_text)
+            return grade_gpqa(q["item"], raw_text, True)
         if kind == "aime":
-            return grade_aime(q["item"], raw_text)
+            return grade_aime(q["item"], raw_text, True)
         raise ValueError(kind)
 
     def start_srv(pack_dir: Path, log_path: Path, max_conc: int) -> subprocess.Popen:

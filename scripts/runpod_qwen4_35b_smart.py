@@ -171,6 +171,11 @@ def main() -> None:
         p_host, p_port_s = args.patch_eval_only.split(":", 1)
         p_port = int(p_port_s)
         for up_rel in (
+            "code_sandbox.py",
+            "scripts/eval_public_coding.py",
+            "scripts/eval_public_mlx_serve.py",
+            "scripts/vllm_eval_grid.py",
+            "scripts/run_identity.py",
             "scripts/vllm_eval_v4_six_arm.py",
             "vllm_looped_qwen38/vllm_looped_qwen38/__init__.py",
             "vllm_looped_qwen38/vllm_looped_qwen38/layers.py",
@@ -202,6 +207,11 @@ def main() -> None:
         u_host, u_port_s = args.upgrade_live_pod.split(":", 1)
         u_port = int(u_port_s)
         for up_rel in (
+            "code_sandbox.py",
+            "scripts/eval_public_coding.py",
+            "scripts/eval_public_mlx_serve.py",
+            "scripts/vllm_eval_grid.py",
+            "scripts/run_identity.py",
             "scripts/vllm_eval_v4_six_arm.py",
             "vllm_looped_qwen38/vllm_looped_qwen38/layers.py",
             "vllm_looped_qwen38/vllm_looped_qwen38/modeling_looped_qwen4_exp.py",
@@ -473,9 +483,15 @@ mkdir -p /workspace/loopedqwen/tests /workspace/loopedqwen/runs/qwen4_35b_v41/ev
             "scripts/build_qwen4_anchor_rows.py",
             "scripts/distill_qwen4_35b_traces.py",
             "scripts/distill_qwen4_hard_frontier.py",
+            "code_sandbox.py",
             "scripts/eval_public_coding.py",
             "scripts/train_flash_loop.py",
             "scripts/train_v3_rlvr.py",
+            "scripts/distill_v3_direct.py",
+            "scripts/build_v3_dataset.py",
+            "scripts/eval_public_mlx_serve.py",
+            "scripts/vllm_eval_grid.py",
+            "scripts/run_identity.py",
             "scripts/vllm_eval_v4_six_arm.py",
             "scripts/verify_zero_contamination.py",
             "tests/test_qwen4_35b_loop.py",
