@@ -7,6 +7,8 @@ v2 upgrades for coding & fast speculative inference:
   * Optional ``--enable-mtp`` lossless self-speculative decoding via ``speculative.py``
     (with ``--num-draft-tokens`` and ``--think-cap`` graceful ``</think>`` closure
     so long coding reasoning chains never exhaust ``max_tokens`` before emitting code).
+    It serves non-streaming greedy chat requests; requests with tools, stop strings,
+    sampling, penalties, logit bias or logprobs take ``mlx_lm.server``'s own path.
   * Multi-turn prefix caching (``--prompt-cache-size``, snapshotting prefill state
     before ``<think>`` tokens so subsequent coding-agent tool turns reuse KV/DeltaNet
     caches cleanly).
@@ -236,60 +238,73 @@ class BenchmarkAPI(APIHandler):
             return
 
         # Non-streaming MTP speculative fast path when --enable-mtp is active
-        if provider.mtp_active and not self.stream and request.tools is None:
+        if provider.mtp_active and self._mtp_can_serve(request, stop_words):
             return self._handle_mtp_nonstream(provider, request)
 
         return super().handle_completion(request, stop_words)
 
+    def _mtp_can_serve(self, request, stop_words) -> bool:
+        """MTP decodes greedily and returns only tokens; mlx_lm.server does the rest."""
+        return (
+            request.request_type == "chat"
+            and not self.stream
+            and request.tools is None
+            and not stop_words
+            and self.temperature == 0
+            and not self.logprobs
+            and self.top_logprobs <= 0
+            and not self.logit_bias
+            and self.repetition_penalty in (0, 1)
+            and not getattr(self, "presence_penalty", 0)
+            and not getattr(self, "frequency_penalty", 0)
+        )
+
     def _handle_mtp_nonstream(self, provider: FixedModel, request):
         tok = provider.tokenizer
-        on, effort = provider.modes[self.requested_model]
-        prompt_ids = tok.apply_chat_template(
-            self.body.get("messages", []),
-            add_generation_prompt=True,
-            enable_thinking=on,
-            reasoning_effort=effort,
-        )
-        remaining = provider.context - len(prompt_ids)
-        if remaining <= 0:
-            self.send_json({"error": "prompt exceeds served context"}, 400)
-            return
-        cap = min(self.max_tokens, remaining)
+        generator = self.response_generator
         eos_ids = list(getattr(tok, "eos_token_ids", None) or [tok.eos_token_id])
-        think_end = (
-            tok.encode("</think>\n\n", add_special_tokens=False)
-            if on and provider.cli_args.think_cap
-            else None
-        )
         stats = SpecDecodeStats()
+        model = ModelDescription(self.requested_model, self.requested_draft_model, self.adapter)
+        args = SimpleNamespace(
+            model=model,
+            max_tokens=self.max_tokens,
+            chat_template_kwargs=self.body.get("chat_template_kwargs"),
+        )
 
-        def _generate() -> tuple[list[int], float]:
+        def _generate() -> tuple[list[int], list[int], float]:
+            # Same prompt as on the normal path; also caps args.max_tokens to the context.
+            prompt_ids = generator._tokenize(tok, request, args)[0]
+            think_cap = (
+                provider.cli_args.think_cap
+                if args.chat_template_kwargs["enable_thinking"]
+                else None
+            )
             t0 = time.perf_counter()
             tokens = [
                 s.token
                 for s in mtp_speculative_stream(
                     provider.model,
                     prompt_ids,
-                    max_tokens=cap,
+                    max_tokens=args.max_tokens,
                     num_draft=provider.cli_args.num_draft_tokens,
                     eos_token_ids=eos_ids,
-                    think_end_tokens=think_end,
-                    think_cap=provider.cli_args.think_cap if on else None,
+                    think_end_tokens=(
+                        tok.encode("</think>\n\n", add_special_tokens=False) if think_cap else None
+                    ),
+                    think_cap=think_cap,
                     prefill_step_size=provider.cli_args.prefill_step_size,
                     stats_out=stats,
                 )
             ]
-            return tokens, time.perf_counter() - t0
+            return prompt_ids, tokens, time.perf_counter() - t0
 
         try:
-            out_ids, elapsed = self.response_generator.run_on_generation_thread(
-                _generate,
-                ModelDescription(self.requested_model, self.requested_draft_model, self.adapter),
-            )
+            prompt_ids, out_ids, elapsed = generator.run_on_generation_thread(_generate, model)
         except Exception as exc:
             logging.exception("MTP generation failed")
             self.send_json({"error": str(exc)}, 400 if isinstance(exc, ValueError) else 500)
             return
+        on = args.chat_template_kwargs["enable_thinking"]
         # The end-of-turn token belongs to token_ids and usage, not to the text.
         raw_text = tok.decode(out_ids[:-1] if out_ids[-1] in eos_ids else out_ids)
         reasoning_content = None

@@ -189,3 +189,56 @@ def test_mtp_reply_has_no_end_of_turn_token(serve):
     assert choice["message"]["content"] == " ".join(kept)
     # The token itself still counts.
     assert len(choice["token_ids"]) == reply["usage"]["completion_tokens"] == len(kept) + 1
+
+
+def _content(reply: dict) -> str:
+    return reply["choices"][0]["message"]["content"]
+
+
+def test_mtp_path_takes_only_requests_it_can_serve(serve):
+    s = serve()
+    _, greedy = s.post()
+    assert greedy["speculative"]["method"] == "mtp"
+    words = _content(greedy).split()
+    # At temperature 0 these change nothing.
+    _, same = s.post(temperature=0, seed=3, top_p=0.5, repetition_penalty=1.0, stop=[])
+    assert "speculative" in same and _content(same) == _content(greedy)
+
+    _, stopped = s.post(stop=[words[4]])
+    assert _content(stopped).split() == words[:4]
+    assert stopped["choices"][0]["finish_reason"] == "stop"
+
+    _, forced = s.post(logit_bias={"77": 1000.0})
+    assert _content(forced).split() == ["t77"] * 12
+
+    _, scored = s.post(logprobs=True)
+    assert len(scored["choices"][0]["logprobs"]["content"]) == 12
+
+    for body in (
+        {"temperature": 0.7, "seed": 3},
+        {"repetition_penalty": 1.3},
+        {"presence_penalty": 0.5},
+        {"frequency_penalty": 0.5},
+        {"top_logprobs": 2},
+    ):
+        status, reply = s.post(**body)
+        assert status == 200 and "speculative" not in reply, body
+
+
+def test_mtp_path_reads_the_same_prompt_as_the_normal_path(serve):
+    s = serve()
+    # A stop word that never appears sends the same request through the normal path.
+    for body in (
+        {"path": "/v1/completions", "prompt": "t12 t24 t36"},
+        {"messages": [{"role": "user", "content": [{"type": "text", "text": "t12 t24 t36"}]}]},
+        {"model": THINKING, "chat_template_kwargs": {"enable_thinking": False}},
+        {"model": PLAIN, "chat_template_kwargs": {"enable_thinking": True}},
+    ):
+        status, reply = s.post(**json.loads(json.dumps(body)))
+        normal_status, normal = s.post(**json.loads(json.dumps(body)), stop=["never"])
+        assert status == normal_status == 200, body
+        assert reply["usage"]["prompt_tokens"] == normal["usage"]["prompt_tokens"], body
+        assert reply["choices"][0].get("text") == normal["choices"][0].get("text"), body
+
+    status, reply = s.post(messages=[{"role": "user", "content": "t5 " * 5000}])
+    assert status == 400 and "exceeds the served context" in reply["error"]
