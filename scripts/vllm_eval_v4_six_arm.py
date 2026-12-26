@@ -128,7 +128,7 @@ def build_stateful_agent_bench(n: int = 80, seed: int = 2026) -> List[dict]:
         pre_locked = set(rng.sample(svcs, rng.randint(1, 2)))
         dirty_cfg = set(rng.sample(svcs, rng.randint(1, 2)))
         needs_mig = set(rng.sample(svcs, rng.randint(2, min(3, k))))
-        stale_tx = set(rng.sample(list(needs_mig), 1))
+        stale_tx = set(rng.sample(sorted(needs_mig), 1))
         max_concurrent_locks = 1 if (idx % 2 == 0) else 2
 
         env_spec = {
