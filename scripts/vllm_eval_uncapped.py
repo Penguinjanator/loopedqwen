@@ -101,7 +101,7 @@ def limit_text(summary: dict) -> str:
 def load_suites_for_mode(mode: str, cache_dir: Path, cap_tokens: int = 81920, aime_trials: int = 1) -> Dict[str, dict]:
     if mode == "stage1a-completion":
         he_items = pq.read_table(str(ROOT / "data/public_benchmarks/test-00000-of-00001-5973903632b82d40.parquet")).to_pylist()
-        lcb_all = [json.loads(l) for l in (ROOT / "data/public_benchmarks/test6.jsonl").read_text().splitlines() if l.strip()]
+        lcb_all = [json.loads(l) for l in (ROOT / "data/public_benchmarks/test6.jsonl").read_text().split("\n") if l.strip()]
         rng = random.Random(42)
         by_diff: Dict[str, list] = {}
         for row in lcb_all:
@@ -114,7 +114,7 @@ def load_suites_for_mode(mode: str, cache_dir: Path, cap_tokens: int = 81920, ai
             lcb_sub.extend(rows_c[:take])
         lcb_sub = lcb_sub[:60]
 
-        gpqa_all = [json.loads(l) for l in (ROOT / "data/public_benchmarks/gpqa_diamond.jsonl").read_text().splitlines() if l.strip()]
+        gpqa_all = [json.loads(l) for l in (ROOT / "data/public_benchmarks/gpqa_diamond.jsonl").read_text().split("\n") if l.strip()]
         rng_g = random.Random(42)
         gpqa_shuf = list(gpqa_all)
         rng_g.shuffle(gpqa_shuf)
@@ -122,7 +122,7 @@ def load_suites_for_mode(mode: str, cache_dir: Path, cap_tokens: int = 81920, ai
 
         aime_all = pq.read_table(str(ROOT / "data/aime.parquet")).to_pylist()
         aime24 = [r for r in aime_all if "2024_AIME" in str(r.get("url", ""))] or aime_all[-30:]
-        aime25 = [json.loads(l) for l in (ROOT / "data/public_benchmarks/aime_2025.jsonl").read_text().splitlines() if l.strip()]
+        aime25 = [json.loads(l) for l in (ROOT / "data/public_benchmarks/aime_2025.jsonl").read_text().split("\n") if l.strip()]
 
         return {
             "humaneval_plus_direct": {
@@ -266,7 +266,7 @@ def load_suites_for_mode(mode: str, cache_dir: Path, cap_tokens: int = 81920, ai
     if mode == "gate0-deep":
         aime_all = pq.read_table(str(ROOT / "data/aime.parquet")).to_pylist()
         aime24 = [r for r in aime_all if "2024_AIME" in str(r.get("url", ""))] or aime_all[-30:]
-        aime25 = [json.loads(l) for l in (ROOT / "data/public_benchmarks/aime_2025.jsonl").read_text().splitlines() if l.strip()]
+        aime25 = [json.loads(l) for l in (ROOT / "data/public_benchmarks/aime_2025.jsonl").read_text().split("\n") if l.strip()]
         hefix_pq = download_parquet_cached(
             "https://huggingface.co/api/datasets/bigcode/humanevalpack/parquet/python/test/0.parquet",
             cache_dir / "humanevalpack_python_test.parquet",

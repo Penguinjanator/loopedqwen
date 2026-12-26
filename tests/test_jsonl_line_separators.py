@@ -1,4 +1,4 @@
-"""Training traces may contain U+2028, U+2029 or U+0085 inside a string.
+"""Training traces and benchmark problems may contain U+2028, U+2029 or U+0085 inside a string.
 
 The writers leave them as they are, and str.splitlines() cuts a row there, so
 json.loads failed after a finished distillation. The rows end only at "\\n".
@@ -17,9 +17,10 @@ sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 
 from distill_qwen4_hard_frontier import merge_hard_with_existing
 
-TRACE_READERS = [
+JSONL_READERS = [
     "build_qwen4_anchor_rows.py", "curate_qwen4_v11_rows.py", "distill_qwen4_hard_frontier.py", "distill_v3_direct.py",
     "qwen4_self_edit_study.py", "runpod_qwen4_35b_smart.py", "runpod_v3_train.py", "runpod_v4_open_channel.py",
+    "vllm_eval_grid.py", "vllm_eval_uncapped.py", "vllm_eval_v4_six_arm.py",
 ]
 
 
@@ -38,7 +39,7 @@ def test_hard_frontier_merge_keeps_rows_with_unicode_line_separators(tmp_path):
     assert len(out) >= 8 and all(r["prompt"] == odd for r in out)
 
 
-@pytest.mark.parametrize("name", TRACE_READERS)
+@pytest.mark.parametrize("name", JSONL_READERS)
 def test_files_are_not_read_with_splitlines(name):
     source = (ROOT / "scripts" / name).read_text(encoding="utf-8")
     assert re.findall(r".*\.read_text\([^)]*\)\.splitlines\(\).*", source) == []

@@ -265,9 +265,9 @@ def load_bfcl_suite(cache_dir: Path, n_total: int = 120) -> List[dict]:
                 f"possible_answer/BFCL_v3_{split_name}.json",
                 cache_dir,
             )
-            qs = [json.loads(l) for l in q_file.read_text().splitlines() if l.strip()]
+            qs = [json.loads(l) for l in q_file.read_text().split("\n") if l.strip()]
             ans_map = {}
-            for l in a_file.read_text().splitlines():
+            for l in a_file.read_text().split("\n"):
                 if l.strip():
                     ar = json.loads(l)
                     ans_map[ar["id"]] = ar["ground_truth"]
@@ -416,7 +416,7 @@ def load_all_v4_suites(
     if not lcb_path.exists():
         dl_lcb = _hf_dl("livecodebench/code_generation_lite", "test6.jsonl", cache_dir)
         lcb_path.write_bytes(dl_lcb.read_bytes())
-    lcb_all = [json.loads(l) for l in lcb_path.read_text().splitlines() if l.strip()]
+    lcb_all = [json.loads(l) for l in lcb_path.read_text().split("\n") if l.strip()]
     rng = random.Random(42)
     by_diff: Dict[str, list] = {}
     for row in lcb_all:
@@ -446,7 +446,7 @@ def load_all_v4_suites(
     # 5. AIME 2025 (n=30)
     aime25_path = pub_dir / "aime_2025.jsonl"
     if aime25_path.exists():
-        aime25 = [json.loads(l) for l in aime25_path.read_text().splitlines() if l.strip()]
+        aime25 = [json.loads(l) for l in aime25_path.read_text().split("\n") if l.strip()]
     else:
         dl_a25 = download_parquet_cached(
             "https://huggingface.co/api/datasets/yentinglin/aime_2025/parquet/default/train/0.parquet",
@@ -1184,8 +1184,8 @@ def aggregate_scorecard(
                 if problem:
                     not_compared[s] = problem
                     continue
-                rb = {r["i"]: r for r in (json.loads(l) for l in f_base.read_text().splitlines() if l.strip())}
-                ra = {r["i"]: r for r in (json.loads(l) for l in f_arm.read_text().splitlines() if l.strip())}
+                rb = {r["i"]: r for r in (json.loads(l) for l in f_base.read_text().split("\n") if l.strip())}
+                ra = {r["i"]: r for r in (json.loads(l) for l in f_arm.read_text().split("\n") if l.strip())}
                 w = l = sh = lg = 0
                 for idx in sorted(set(rb) & set(ra)):
                     b_oks = rb[idx].get("rep_oks") or [bool(rb[idx]["passed"])]

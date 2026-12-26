@@ -127,10 +127,10 @@ def grade_mmlu_pro(item: dict, raw_text: Optional[str], thinking: bool) -> bool:
 def load_all_suites(cache_dir: Path) -> Dict[str, dict]:
     """Load deterministic, zero-bias benchmark slices."""
     he_items = pq.read_table(str(ROOT / "data/public_benchmarks/test-00000-of-00001-5973903632b82d40.parquet")).to_pylist()
-    mbpp_items = [json.loads(l) for l in (ROOT / "data/public_benchmarks/mbpp_plus.jsonl").read_text().splitlines() if l.strip()][:150]
+    mbpp_items = [json.loads(l) for l in (ROOT / "data/public_benchmarks/mbpp_plus.jsonl").read_text().split("\n") if l.strip()][:150]
 
     # Stratified LiveCodeBench v6 (n=60 preserving Easy/Medium/Hard proportions)
-    lcb_all = [json.loads(l) for l in (ROOT / "data/public_benchmarks/test6.jsonl").read_text().splitlines() if l.strip()]
+    lcb_all = [json.loads(l) for l in (ROOT / "data/public_benchmarks/test6.jsonl").read_text().split("\n") if l.strip()]
     rng = random.Random(42)
     by_diff: Dict[str, list] = {}
     for row in lcb_all:
@@ -146,10 +146,10 @@ def load_all_suites(cache_dir: Path) -> Dict[str, dict]:
     # AIME 2024 (n=30) & AIME 2025 (n=30)
     aime_all = pq.read_table(str(ROOT / "data/aime.parquet")).to_pylist()
     aime24 = [r for r in aime_all if "2024_AIME" in str(r.get("url", ""))] or aime_all[-30:]
-    aime25 = [json.loads(l) for l in (ROOT / "data/public_benchmarks/aime_2025.jsonl").read_text().splitlines() if l.strip()]
+    aime25 = [json.loads(l) for l in (ROOT / "data/public_benchmarks/aime_2025.jsonl").read_text().split("\n") if l.strip()]
 
     # GPQA Diamond (n=60 deterministic shuffled subset)
-    gpqa_all = [json.loads(l) for l in (ROOT / "data/public_benchmarks/gpqa_diamond.jsonl").read_text().splitlines() if l.strip()]
+    gpqa_all = [json.loads(l) for l in (ROOT / "data/public_benchmarks/gpqa_diamond.jsonl").read_text().split("\n") if l.strip()]
     rng_g = random.Random(42)
     gpqa_shuf = list(gpqa_all)
     rng_g.shuffle(gpqa_shuf)
@@ -457,7 +457,7 @@ def aggregate_scoreboard(out_dir: Path, out_name: str = "scoreboard.json") -> di
     board: Dict[str, Dict[int, dict]] = {}
     items_by_suite: Dict[str, Dict[int, Dict[int, dict]]] = {}
     for p in sorted(out_dir.glob("*_T*.jsonl")):
-        for ln in p.read_text().splitlines():
+        for ln in p.read_text().split("\n"):
             if not ln.strip():
                 continue
             r = json.loads(ln)
