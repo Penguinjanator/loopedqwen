@@ -45,6 +45,21 @@ def write_pack_file(path: Path, text: str) -> None:
     path.write_text(text)
 
 
+def check_loop_config(lc: dict) -> None:
+    """Refuse adapters whose extra passes the looped_qwen38 plugin computes differently.
+
+    v4 and v4.1 adapters are trained with delta_rms_match (tanh gates on RMS-matched
+    deltas). The plugin has only the v3 formula: such a pack loads without a warning
+    and gives other hidden states than the adapter was trained for.
+    """
+    if lc.get("delta_rms_match"):
+        raise SystemExit(
+            "Refusing to export: this adapter was trained with delta_rms_match=true (v4/v4.1), "
+            "which the looped_qwen38 mlx-serve plugin does not implement. Use a v3/v3.1 adapter, "
+            "or run this one with scripts/run_mlx.py or the vLLM plugin."
+        )
+
+
 def check_out_dir(out: Path, base: Path) -> None:
     """Refuse a pack dir that is, contains, or sits inside the base model dir.
 
@@ -384,7 +399,6 @@ def main() -> None:
     base = _resolve_base_model(args.base_model, preferred_bits=args.bits)
     out = Path(args.out).expanduser().resolve()
     check_out_dir(out, base)
-    out.mkdir(parents=True, exist_ok=True)
 
     if args.checkpoint:
         ckpt = Path(args.checkpoint).expanduser().resolve()
@@ -402,6 +416,8 @@ def main() -> None:
         lc = meta.get("loop_config", meta)
     else:
         lc = dict(DEFAULT_LOOP_CONFIG)
+    check_loop_config(lc)
+    out.mkdir(parents=True, exist_ok=True)
 
     mtp_path: Optional[Path] = None
     if not args.no_mtp:

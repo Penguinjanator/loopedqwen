@@ -29,12 +29,18 @@ import json
 import os
 import re
 import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import mlx.core as mx
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.export_mlx_serve_pack import check_loop_config
 
 G1_SUBMODULES = (
     "linear_attn.in_proj_qkv",
@@ -276,6 +282,9 @@ def build_loop_mixed_pack(
     max_shard_bytes: int = 4 * 1024**3,
 ) -> dict:
     t0 = time.perf_counter()
+    meta_path = adapter_ckpt.with_suffix(".json")
+    lc = json.loads(meta_path.read_text()).get("loop_config", {}) if meta_path.is_file() else {}
+    check_loop_config(lc)
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = json.loads((base_dir / "config.json").read_text())
     tc = cfg.get("text_config", cfg)
@@ -285,8 +294,6 @@ def build_loop_mixed_pack(
     src_gs = int(src_q.get("group_size", 64)) if isinstance(src_q, dict) else 64
     src_bits = int(src_q.get("bits", 8)) if isinstance(src_q, dict) else 8
 
-    meta_path = adapter_ckpt.with_suffix(".json")
-    lc = json.loads(meta_path.read_text()).get("loop_config", {}) if meta_path.is_file() else {}
     core_start = int(lc.get("core_start", 24))
     core_end = int(lc.get("core_end", 40))
     coda_lora_layers = int(lc.get("coda_lora_layers", 12))

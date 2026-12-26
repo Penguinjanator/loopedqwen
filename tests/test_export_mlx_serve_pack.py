@@ -102,6 +102,47 @@ class ExportOverOldPackTest(unittest.TestCase):
         self.assertFalse((self.out / "generation_config.json").is_symlink())
 
 
+class RmsMatchedAdapterTest(unittest.TestCase):
+    """v4/v4.1 adapters need a formula that the mlx-serve plugin does not have."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.base = _make_base(root)
+        self.ckpt = root / "ckpt.safetensors"
+        _write_safetensors(self.ckpt, "core_steps.0.mixer.gamma")
+        self.out = root / "pack"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write_meta(self, **loop_config) -> None:
+        self.ckpt.with_suffix(".json").write_text(json.dumps({"version": 2, "loop_config": loop_config}))
+
+    def test_export_refuses(self) -> None:
+        self._write_meta(delta_rms_match=True)
+        with self.assertRaises(subprocess.CalledProcessError) as ctx:
+            _export(self.base, self.ckpt, self.out)
+        self.assertIn("delta_rms_match", ctx.exception.stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_mixed_pack_builder_refuses(self) -> None:
+        self._write_meta(delta_rms_match=True)
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "build_loop_mixed_pack.py"),
+             "--base-model", str(self.base), "--checkpoint", str(self.ckpt), "--out", str(self.out)],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Refusing to export", proc.stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_v3_adapter_is_exported(self) -> None:
+        self._write_meta(delta_rms_match=False)
+        _export(self.base, self.ckpt, self.out)
+        self.assertTrue((self.out / "config.json").is_file())
+
+
 class OutDirGuardTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
