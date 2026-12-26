@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runpod_lifecycle import JobWatch, PodGuard, exit_trap
+from runpod_lifecycle import RUN_TAG, JobWatch, PodGuard, exit_trap
 from runpod_v3_smoke import (
     read_gh_token,
     read_hf_token,
@@ -48,6 +48,30 @@ def scp_from(host: str, port: int, src: str, dst: str) -> int:
         f"root@{host}:{src}",
         dst,
     ])
+
+
+# Runs at the start of a new eval on an attached pod, once its own exit trap is set. The earlier
+# run is killed with SIGKILL, or its exit trap would terminate the pod; only the eval itself gets
+# SIGTERM and 20 s, so that the JSONL it writes stays whole.
+STOP_EARLIER_RUN = r"""
+mine=$(ps -o pgid= -p $$ | tr -d ' ')
+for old in $(pgrep -f '^(timeout .* )?bash /workspace/run_eval' || true); do
+  group=$(ps -o pgid= -p "$old" | tr -d ' ' || true)
+  if [ -z "$group" ] || [ "$group" = "$mine" ]; then continue; fi
+  for p in $(pgrep -g "$group" || true); do
+    case "$(ps -o args= -p "$p" || true)" in
+      *eval_public_coding.py*) kill -TERM "$p" 2>/dev/null || true ;;
+      *) kill -KILL "$p" 2>/dev/null || true ;;
+    esac
+  done
+done
+for _ in $(seq 20); do
+  pgrep -f '^[^ ]*python[^ ]* .*eval_public_coding[.]py' >/dev/null || break
+  sleep 1
+done
+# The pattern must not match the ssh shell that launches this script: it has the whole text in its arguments.
+pkill -KILL -f '^[^ ]*python[^ ]* .*eval_public_coding[.]py' || true
+"""
 
 
 def main() -> None:
@@ -86,8 +110,8 @@ def main() -> None:
     local_out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     pods = PodGuard(api_key)
-    if pod_id:
-        pods.add(pod_id)
+    job = f"eval_{RUN_TAG}"  # own file names, so that nothing of an earlier run on the pod is read
+    launched = False
 
     try:
         if not pod_id:
@@ -156,8 +180,7 @@ mkdir -p /workspace/loopedqwen/data/public_benchmarks /workspace/loopedqwen/runs
             if args.include_aime and Path("/tmp/aime_2024.parquet").exists():
                 assert scp_to(host, port, "/tmp/aime_2024.parquet", "/workspace/loopedqwen/data/aime.parquet") == 0
         else:
-            print(f"[eval] Attached to existing eval pod {pod_id} ({host}:{port}); stopping any old eval_public_coding.py cleanly so JSONL resumes...", flush=True)
-            ssh_run(host, port, "pkill -f eval_public_coding.py || true; sleep 2", timeout_s=30)
+            print(f"[eval] Attaching to existing eval pod {pod_id} ({host}:{port}); the new run stops any earlier one and resumes its JSONL...", flush=True)
 
         aime_block = ""
         if args.include_aime:
@@ -174,7 +197,7 @@ python3 -u scripts/eval_public_coding.py \\
 
         max_secs = args.max_mins * 60
         end_of_job = exit_trap(
-            "eval",
+            job,
             label="eval-pod",
             hf_repo=args.hf_repo,
             uploads=[("runs/v3_bugopt/eval_out", f"v3_runs/eval_{args.ckpt_name}", "**/*.jsonl")],
@@ -189,6 +212,7 @@ if [ -r /proc/1/environ ]; then
 fi
 
 {end_of_job}
+{STOP_EARLIER_RUN if args.attach_pod_id else ""}
 cd /workspace/loopedqwen
 if [ ! -f runs/v3_bugopt/eval_ckpt/{args.ckpt_name}.safetensors ]; then
   python3 -c "
@@ -220,15 +244,17 @@ python3 -u scripts/eval_public_coding.py \\
 echo "================ ALL EVALS COMPLETE ================"
 """
         wrapper = (
-            f"cat <<'EOF_V3_EVAL' > /workspace/run_eval.sh\n{remote_script}\nEOF_V3_EVAL\n"
-            f"chmod +x /workspace/run_eval.sh\n"
-            f"nohup timeout --signal=TERM {max_secs} bash /workspace/run_eval.sh > /workspace/eval.log 2>&1 < /dev/null &\n"
-            f"sleep 2 && ps aux | grep run_eval.sh | grep -v grep\n"
+            f"cat <<'EOF_V3_EVAL' > /workspace/run_{job}.sh\n{remote_script}\nEOF_V3_EVAL\n"
+            f"chmod +x /workspace/run_{job}.sh\n"
+            f"nohup timeout --signal=TERM {max_secs} bash /workspace/run_{job}.sh > /workspace/{job}.log 2>&1 < /dev/null &\n"
+            f"sleep 2 && ps aux | grep run_{job}.sh | grep -v grep\n"
         )
-        assert ssh_run(host, port, wrapper, timeout_s=60) == 0
+        assert ssh_run(host, port, wrapper, timeout_s=60) == 0, f"Failed to launch run_{job}.sh"
+        launched = True
+        pods.add(pod_id)  # an attached pod is ours to terminate only from here on
         print(f"[eval] Detached eval suite started on pod {pod_id} (dual kill-switch, cap={args.max_mins}m). Polling every 60s...", flush=True)
 
-        watch = JobWatch(pods, pod_id, host, port, job="eval", max_secs=max_secs)
+        watch = JobWatch(pods, pod_id, host, port, job=job, max_secs=max_secs)
         for _ in watch.polls(60):
             if not pod_is_alive(api_key, pod_id):
                 print(f"[eval-poll {(time.time()-t0)/60:.1f}m] Pod {pod_id} no longer exists.", flush=True)
@@ -244,7 +270,7 @@ echo "================ ALL EVALS COMPLETE ================"
                         "-o", "UserKnownHostsFile=/dev/null",
                         "-o", "ConnectTimeout=15",
                         f"root@{host}",
-                        watch.command + "tail -n 8 /workspace/eval.log 2>/dev/null || true",
+                        watch.command + f"tail -n 8 /workspace/{job}.log 2>/dev/null || true",
                     ],
                     text=True,
                     timeout=30,
@@ -261,6 +287,12 @@ echo "================ ALL EVALS COMPLETE ================"
                 break
     finally:
         pods.close()
+        if args.attach_pod_id and not launched:
+            print(
+                f"[CRITICAL] The new eval did not start on pod {pod_id}, which holds earlier results. "
+                "It was not terminated: if nothing runs on it, it is still running and billing until you do.",
+                flush=True,
+            )
 
     # Pull all eval JSONLs & log from HF AFTER pod termination
     subprocess.call([

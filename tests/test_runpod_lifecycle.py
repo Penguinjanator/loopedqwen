@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -467,7 +468,7 @@ class FakePod:
         (box / "py/huggingface_hub.py").write_text(FAKE_HUB)
         (box / "py/sitecustomize.py").write_text(FAKE_NET)
         self.stub("python3", f'exec "{sys.executable}" "$@"')
-        self.stub("sleep", 'echo $(( $(cat "$BOX/clock") + $1 )) > "$BOX/clock"')
+        self.stub("sleep", 'echo $(( $(cat "$BOX/clock") + $1 )) > "$BOX/clock"; [ $1 != 1 ] || exec /bin/sleep 0.1')
         self.stub("date", 'cat "$BOX/clock"')
         if not Path("/usr/bin/timeout").exists():  # macOS
             self.stub("timeout", 'shift 3; exec "$@"')
@@ -483,11 +484,18 @@ class FakePod:
         (self.box / "hub_up_at").write_text(str(1_000_000 + seconds))
 
     def local(self, text: str) -> str:
+        # The script kills processes by name: give this pod its own name, or it would hit others here.
+        text = text.replace("eval_public_coding", f"eval_{self.box.parent.name}_{self.box.name}")
         text = text.replace("/workspace", str(self.ws)).replace("/opt/vllm/bin/python", "python3")
         return text.replace("/proc/1/environ", "/nonexistent").replace("/etc/rp_environment", "/nonexistent")
 
     def bash(self, text: str) -> subprocess.CompletedProcess:
+        nowhere = "http://127.0.0.1:9"  # should a stand-in ever be missing, nothing gets out
         env = {
+            "https_proxy": nowhere,
+            "http_proxy": nowhere,
+            "HF_ENDPOINT": nowhere,
+            "HF_HUB_OFFLINE": "1",
             "PATH": f"{self.box}/bin:/usr/bin:/bin",
             "HOME": str(self.box),
             "BOX": str(self.box),
@@ -517,11 +525,12 @@ class FakePod:
         return path.read_text().strip() if path.exists() else None
 
 
-class EndOfJobChecks:
-    """What happens between the end of the work on the pod and its termination."""
+class RemoteJobCase(LauncherCase):
+    """Runs a launcher up to its poll loop, and the script it sent to the pod in a FakePod."""
 
     module = ""
     argv: tuple[str, ...] = ()
+    existing_pods: tuple[str, ...] = ()
     results: dict[str, str] = {}  # file the job writes (in the repo folder) -> its path on HF
     log = ""  # path of the log on HF
 
@@ -533,6 +542,7 @@ class EndOfJobChecks:
         """`state(cloud, seconds since launch)` is what a poll of the pod prints."""
         self.cloud.pods.clear()
         self.cloud.created.clear()
+        self.cloud.pods.update({pod_id: {"id": pod_id, "name": "mine"} for pod_id in self.existing_pods})
         self.launched_at = None
 
         def on_ssh(cloud, cmd):
@@ -558,6 +568,10 @@ class EndOfJobChecks:
 
     def work(self) -> str:
         return "".join(f"mkdir -p {Path(f).parent}; echo x > {f}\n" for f in self.results)
+
+
+class EndOfJobChecks:
+    """What happens between the end of the work on the pod and its termination."""
 
     # -- on the pod ------------------------------------------------------------
     def test_results_are_uploaded_before_the_done_marker_and_the_termination(self) -> None:
@@ -618,7 +632,7 @@ class EndOfJobChecks:
         self.assertIn("exit code was never read", out)
 
 
-class EvalEndOfJobTest(EndOfJobChecks, LauncherCase):
+class EvalEndOfJobTest(EndOfJobChecks, RemoteJobCase):
     module = "runpod_v3_eval"
     results = {
         "runs/v3_bugopt/eval_out/he_direct/a.jsonl": "v3_runs/eval_ckpt_600/he_direct/a.jsonl",
@@ -671,6 +685,73 @@ class EvalEndOfJobTest(EndOfJobChecks, LauncherCase):
         self.assertNotEqual(ended, 0)
         self.assertEqual(self.cloud.pods, {})
         self.assertIn("did not finish", out)
+
+
+# A run that was started earlier on the same pod: its exit trap would terminate the pod.
+OLD_RUN = """
+trap 'echo old trap ran >> "$BOX/events"' EXIT
+python3 -c '
+import os, signal, sys, time
+def stop(*_):
+    open(os.environ["BOX"] + "/events", "a").write("old eval stopped cleanly\\n")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+open(os.environ["BOX"] + "/old_started", "w").close()
+time.sleep(60)
+' eval_public_coding.py
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux", "stops processes the way the Linux pod does")
+class AttachTest(RemoteJobCase):
+    module = "runpod_v3_eval"
+    argv = ("--attach-pod-id", "podA", "--attach-host", "192.0.2.1", "--attach-port", "2222")
+    existing_pods = ("podA",)
+
+    def test_exit_code_of_an_earlier_run_is_not_taken_for_this_one(self) -> None:
+        pod = self.pod()
+        (pod.ws / "eval.rc").write_text("0\n")
+        self.assertNotIn("DONE", pod.bash(self.poll_cmd).stdout)
+
+    def test_earlier_run_is_stopped_without_its_exit_trap(self) -> None:
+        pod = self.pod()
+        old = pod.ws / "run_eval.sh"
+        old.write_text(pod.local(OLD_RUN))
+        env = {**os.environ, "BOX": str(pod.box), "PATH": f"{pod.box}/bin:/usr/bin:/bin"}
+        self.addCleanup(self.stop_runs, pod)
+        proc = subprocess.Popen(["timeout", "--signal=TERM", "50", "bash", str(old)], env=env)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        for _ in range(100):
+            if (pod.box / "old_started").exists():
+                break
+            REAL_RUN(["/bin/sleep", "0.05"])
+        launch = pod.bash(self.launch_cmd)  # the real launch, with the script text in the shell's arguments
+        self.assertGreaterEqual(launch.returncode, 0, "the new run killed the shell that launched it")
+        for _ in range(200):  # the new run ends at once: the fake Hub has no model to download
+            if "terminate pod1" in pod.events:
+                break
+            REAL_RUN(["/bin/sleep", "0.05"])
+        self.assertEqual(
+            pod.events,
+            ["old eval stopped cleanly", f"upload {EvalEndOfJobTest.log} rc_written=False", "terminate pod1"],
+        )
+        self.assertIsNotNone(proc.wait(timeout=5))
+
+    def stop_runs(self, pod: FakePod) -> None:
+        """Kill what is left of the detached run before its folder disappears."""
+        found = REAL_RUN(["pgrep", "-f", str(pod.ws / "run_eval")], capture_output=True, text=True).stdout
+        for pid in found.split():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid), signal.SIGKILL)
+
+    def test_attached_pod_survives_a_launch_that_failed(self) -> None:
+        self.cloud.pods["podA"] = {"id": "podA", "name": "mine"}
+        self.cloud.on_ssh = lambda _cloud, _cmd: (255, "")
+        ended, out = self.launch(self.module, *self.argv, "--local-out", str(self.tmp / "out"))
+        self.assertNotEqual(ended, 0)
+        self.assertIn("podA", self.cloud.pods)
+        self.assertRegex(out, r"\[CRITICAL\] .*podA.*still running")
 
 
 if __name__ == "__main__":
