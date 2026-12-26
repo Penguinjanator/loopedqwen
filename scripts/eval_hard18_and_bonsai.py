@@ -360,13 +360,21 @@ def main() -> None:
                 )
                 return row
 
+            failed = None
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
                 futs = [ex.submit(_eval_q, item) for item in todo]
                 for fut in concurrent.futures.as_completed(futs):
-                    row = fut.result()
+                    try:
+                        row = fut.result()
+                    except Exception as exc:
+                        print(f"  [{arm_name}] one question failed, the others go on: {exc!r}", flush=True)
+                        failed = exc
+                        continue
                     done_by_idx[int(row["idx"])] = row
                     with items_jsonl.open("a") as fh:
                         fh.write(json.dumps(row) + "\n")
+            if failed is not None:
+                raise failed
 
             items = [done_by_idx[i] for i in sorted(done_by_idx)]
             wall = time.perf_counter() - t_arm0

@@ -387,10 +387,16 @@ def main() -> None:
 
             done_cnt = len(done_map)
             pass_cnt = sum(1 for r in done_map.values() if r["passed"])
+            failed = None
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
                 futs = [ex.submit(_eval_one, pair) for pair in todo]
                 for fut in concurrent.futures.as_completed(futs):
-                    row = fut.result()
+                    try:
+                        row = fut.result()
+                    except Exception as exc:
+                        print(f"  [{suite_key}] one question failed, the others go on: {exc!r}", flush=True)
+                        failed = exc
+                        continue
                     done_map[int(row["idx"])] = row
                     done_cnt += 1
                     if row["passed"]:
@@ -403,6 +409,8 @@ def main() -> None:
                             f"last={row['qid'][:24]:24s} -> {'PASS' if row['passed'] else 'FAIL'} ({row['tokens']:5d}t, {row['sec']:5.1f}s, {row['finish']})",
                             flush=True,
                         )
+            if failed is not None:
+                raise failed
 
             wall = time.perf_counter() - t_suite0
             all_rows = [done_map[i] for i in sorted(done_map)]

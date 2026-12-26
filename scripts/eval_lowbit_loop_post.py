@@ -437,12 +437,20 @@ def main() -> None:
                 return row
 
             t_start = time.perf_counter()
+            failed = None
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
                 for fut in concurrent.futures.as_completed([ex.submit(_ev, x) for x in todo]):
-                    row = fut.result()
+                    try:
+                        row = fut.result()
+                    except Exception as exc:
+                        print(f"  [{arm_name}] one question failed, the others go on: {exc!r}", flush=True)
+                        failed = exc
+                        continue
                     done_map[int(row["idx"])] = row
                     with jsonl_f.open("a") as fh:
                         fh.write(json.dumps(row) + "\n")
+            if failed is not None:
+                raise failed
 
             items = [done_map[i] for i in sorted(done_map)]
             wall = (time.perf_counter() - t_start) + (prev_sec / max(1, args.workers) if prev_sec and todo else 0.0)
